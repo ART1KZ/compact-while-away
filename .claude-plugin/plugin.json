@@ -1,0 +1,47 @@
+{
+  "name": "compact-while-away",
+  "version": "0.1.0",
+  "description": "Keeps a Windows laptop awake until Claude Code's idle compaction runs, lets the agent compact its session after a turn when you ask, and tells a working agent to wrap up near the five-hour limit.",
+  "license": "MIT",
+  "keywords": ["claude-code", "claude-mods", "compaction", "idle-compaction", "prompt-cache", "usage-limit", "windows"],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "power": {
+      "type": "string",
+      "title": "Keep awake on",
+      "description": "ac (default): hold the laptop awake for idle compaction only on AC power. always: on battery too.",
+      "default": "ac",
+      "options": ["ac", "always"]
+    },
+    "minTokens": {
+      "type": "number",
+      "title": "Minimum context",
+      "description": "Hold only when the conversation has at least this many tokens. Match CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS (100000 is Claude Code's floor; its default is 200000).",
+      "default": 100000,
+      "min": 100000
+    },
+    "holdMinutes": {
+      "type": "number",
+      "title": "Longest hold (minutes)",
+      "description": "Never hold the laptop awake longer than this after a turn ends.",
+      "default": 70,
+      "min": 1,
+      "max": 180
+    },
+    "limitPercent": {
+      "type": "number",
+      "title": "Wrap up at (% of five-hour limit)",
+      "description": "When the five-hour usage window reaches this percent while Claude works, ask it to finish safely, write a handoff and compact. 0 turns it off.",
+      "default": 95,
+      "min": 0,
+      "max": 100
+    },
+    "language": {
+      "type": "string",
+      "title": "Language",
+      "description": "Language of the row above the prompt and of the notice sent to Claude.",
+      "default": "en",
+      "options": ["en", "ru"]
+    }
+  }
+}

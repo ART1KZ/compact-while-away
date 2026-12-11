@@ -1,0 +1,5 @@
+{
+  "name": "compact-while-away",
+  "owner": { "name": "ART1KZ" },
+  "plugins": [{ "name": "compact-while-away", "source": "./" }]
+}

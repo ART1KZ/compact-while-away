@@ -1,0 +1,99 @@
+// Pure decisions of compact-while-away: no engine calls, so tests run them directly.
+
+const MIN = 60_000
+/** How long past the cache expiry the hold lasts, so idle compaction has time to finish. */
+const EXPIRY_MARGIN_MS = 3 * MIN
+
+export type HoldInput = {
+  /** Context tokens of the main conversation's last request. */
+  tokens?: number
+  ttl?: '5m' | '1h'
+  isWarm?: boolean
+  /** When the prompt cache expires, in ms since the epoch. */
+  expiresAt?: number
+  now: number
+  minTokens: number
+  holdMinutes: number
+}
+
+export type HoldPlan = { hold: true; until: number } | { hold: false; reason: 'small' | 'ttl' | 'cold' | 'unknown' }
+
+/** Whether to keep the machine awake for idle compaction, and until when. */
+export function holdPlan(i: HoldInput): HoldPlan {
+  if (i.tokens === undefined) return { hold: false, reason: 'unknown' }
+  if (i.tokens < i.minTokens) return { hold: false, reason: 'small' }
+  if (i.ttl !== '1h') return { hold: false, reason: 'ttl' }
+  if (!i.isWarm || (i.expiresAt !== undefined && i.expiresAt <= i.now)) return { hold: false, reason: 'cold' }
+  const cap = i.now + i.holdMinutes * MIN
+  const until = i.expiresAt === undefined ? cap : Math.min(i.expiresAt + EXPIRY_MARGIN_MS, cap)
+  return { hold: true, until }
+}
+
+export type RateLimit = { kind: string; percentUsed: number; resetsAt?: string }
+export type LimitCheck = { crossed: true; key: string; percent: number } | { crossed: false }
+
+/** The five-hour window at or past `threshold`, once per window (`warnedKey` is the window already warned about). */
+export function limitCrossed(limits: readonly RateLimit[], threshold: number, warnedKey: string | null): LimitCheck {
+  if (!(threshold > 0)) return { crossed: false }
+  const w = limits.find(l => l.kind === 'five_hour')
+  if (!w || w.percentUsed < threshold) return { crossed: false }
+  const key = w.resetsAt ?? 'unknown'
+  if (key === warnedKey) return { crossed: false }
+  return { crossed: true, key, percent: w.percentUsed }
+}
+
+export function fmtTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`
+  return String(n)
+}
+
+/** Local wall-clock time, HH:MM. */
+export function fmtTime(ms: number): string {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+export type Lang = 'en' | 'ru'
+export type CompactKind = 'away' | 'request'
+
+const TOOL = 'compact_session'
+
+function sizes(before?: number, after?: number): string {
+  return before !== undefined && after !== undefined ? ` · ${fmtTokens(before)} → ${fmtTokens(after)}` : ''
+}
+
+export function copy(lang: Lang) {
+  if (lang === 'ru') {
+    return {
+      holding: (until: string) => `Жду сжатия сессии в простое до ${until} · ноутбук не уснёт, экран гаснет как обычно`,
+      holdingOnBattery: (until: string) => `Жду сжатия сессии до ${until}, но ноутбук на батарее, поэтому не держу его`,
+      compacted: (kind: CompactKind, at: string, before?: number, after?: number) =>
+        (kind === 'away' ? `Сессия сжата в ${at}, пока тебя не было` : `Сессия сжата в ${at} по запросу`) + sizes(before, after),
+      failed: (reason: string) => `Не удалось сжать сессию: ${reason}`,
+      toolQueued: 'Сжатие поставлено в очередь: оно начнётся сразу после конца этого хода. Закончи ход обычным финальным сообщением.',
+      toolDuplicate: 'Сжатие уже стоит в очереди; новые указания заменили прежние.',
+      limitNotice: (percent: number) =>
+        `[compact-while-away] Израсходовано ${percent}% пятичасового лимита. Заверши работу аккуратно: ` +
+        'доведи текущий шаг до рабочего состояния (ничего не оставляй сломанным или наполовину изменённым), новых крупных шагов не начинай. ' +
+        'Затем последним сообщением напиши итог: что сделано, что осталось, как продолжить. ' +
+        `После этого вызови инструмент ${TOOL} с instructions: «сохрани итог, список оставшихся дел и изменённые файлы». ` +
+        'Если ты уже заканчиваешь — просто закончи так же.',
+    }
+  }
+  return {
+    holding: (until: string) => `Waiting for idle compaction until ${until} · the laptop won't sleep, the screen still turns off`,
+    holdingOnBattery: (until: string) => `Waiting for idle compaction until ${until}, but on battery, so not holding the laptop awake`,
+    compacted: (kind: CompactKind, at: string, before?: number, after?: number) =>
+      (kind === 'away' ? `Session compacted at ${at} while you were away` : `Session compacted at ${at} on request`) + sizes(before, after),
+    failed: (reason: string) => `Could not compact the session: ${reason}`,
+    toolQueued: 'Compaction queued: it starts right after this turn ends. Finish the turn with your usual final message.',
+    toolDuplicate: 'Compaction was already queued; these instructions replace the earlier ones.',
+    limitNotice: (percent: number) =>
+      `[compact-while-away] ${percent}% of the five-hour usage limit is used. Wrap up safely: ` +
+      'bring the current step to a working state (leave nothing broken or half-changed) and start nothing big. ' +
+      'Then write a handoff as your final message: what is done, what is left, how to continue. ' +
+      `Then call the ${TOOL} tool with instructions: "keep the handoff, the list of remaining work and the changed files". ` +
+      'If you are already finishing, finish the same way.',
+  }
+}
