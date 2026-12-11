@@ -47,6 +47,8 @@ type Ctx = {
   idleChain: Promise<void>
   warnedKey: string | null
   isWindows: boolean | null
+  /** A requested compaction handed to /compact: the `manual` compaction it runs is the mod's. */
+  requestPending: boolean
 }
 
 async function setNotice($: EngineInterface, value: Notice | null) {
@@ -174,8 +176,29 @@ async function runQueued($: EngineInterface, c: Ctx) {
     }
     await afterCompaction($, c, 'request', result.tokensBefore, result.tokensAfter)
   } catch (err) {
+    // The desktop app runs Claude Code as an SDK session, where a plugin cannot compact directly
+    // yet ("not available in a headless (-p / SDK) session"): run /compact there instead.
+    if (await compactViaCommand($, c, q.instructions)) return
     c.compactedSinceTurn = wasCompacted
     await setNotice($, { kind: 'error', text: c.t.failed(err instanceof Error ? err.message : String(err)) })
+  }
+}
+
+/**
+ * Runs /compact, as the person would; its `manual` compaction is marked as the mod's, and the
+ * session.compact hook shows it. Resolves false when the command could not run.
+ */
+async function compactViaCommand($: EngineInterface, c: Ctx, instructions?: string): Promise<boolean> {
+  c.requestPending = true
+  try {
+    await $.command.run({ command: 'compact', args: instructions ?? '' })
+    return true
+  } catch (err) {
+    $.ui.log(`/compact failed: ${String(err)}`, { to: 'debug' })
+    return false
+  } finally {
+    // The compaction, if any, has run by now: a later /compact is the person's.
+    c.requestPending = false
   }
 }
 
@@ -238,6 +261,7 @@ export const register: Register = (on, options) => {
     idleChain: Promise.resolve(),
     warnedKey: null,
     isWindows: null,
+    requestPending: false,
   }
 
   on('session.start', async ($, e, next) => {
@@ -295,12 +319,14 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // The mod's own compaction (trigger `plugin`) is handled where it is made, in runQueued.
+  // The mod's own compaction (trigger `plugin`) is handled where it is made, in runQueued;
+  // in an SDK session it runs as /compact, a `manual` one marked by requestPending.
   on('session.compact', { trigger: ['auto', 'manual'] }, async ($, e, next) => {
     const wasAway = !c.personSinceIdle && !c.inMainTurn
     const result = await next(e)
     if (e.agentId || result.skip !== undefined) return result
-    const kind: CompactKind | null = e.trigger === 'auto' && wasAway ? 'away' : null
+    const kind: CompactKind | null =
+      e.trigger === 'manual' && c.requestPending ? 'request' : e.trigger === 'auto' && wasAway ? 'away' : null
     await afterCompaction($, c, kind, result.tokensBefore, result.tokensAfter)
     return result
   }).catch(($, e, next) => next(e))

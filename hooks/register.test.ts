@@ -12,9 +12,10 @@ type On = Parameters<TestBody>[1]
 type Usage = { tokens?: number; ttl?: '5m' | '1h'; isWarm?: boolean; expiresAt?: number; stale?: boolean }
 
 /** Stands for the engine beneath the mod: usage, machine, clock, tool registry, compaction, spawn, prompts, turns. */
-function engine(on: On, usage: Usage, opts: { compactSkip?: string; compactDelayMs?: number } = {}) {
+function engine(on: On, usage: Usage, opts: { compactSkip?: string; compactDelayMs?: number; headless?: boolean; commandFails?: boolean } = {}) {
   const seen = {
     compactions: [] as (string | undefined)[],
+    commands: [] as string[],
     spawns: [] as string[][],
     killed: 0,
     prompts: [] as { text: string; wait?: boolean }[],
@@ -39,6 +40,10 @@ function engine(on: On, usage: Usage, opts: { compactSkip?: string; compactDelay
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
   on('session.compact', async (_, e) => {
+    // The desktop app runs Claude Code as an SDK session, where a plugin cannot compact directly.
+    if (opts.headless && e.trigger !== 'manual' && e.trigger !== 'auto') {
+      throw new Error('$.session.compact: not available in a headless (-p / SDK) session yet: compaction here runs inside a turn (a /compact prompt)')
+    }
     seen.compactions.push(e.instructions)
     if (opts.compactDelayMs) await clock.sleep(opts.compactDelayMs)
     if (opts.compactSkip) return { skip: opts.compactSkip }
@@ -55,6 +60,13 @@ function engine(on: On, usage: Usage, opts: { compactSkip?: string; compactDelay
     } finally {
       seen.killed += 1
     }
+  })
+  // /compact runs a manual compaction and resolves once it is over; the test body plays that compaction.
+  on('command.run', async (_, e) => {
+    seen.commands.push(`/${e.command} ${e.args}`.trim())
+    if (opts.commandFails) throw new Error('command refused')
+    await clock.sleep(1_000)
+    return {}
   })
   on('prompt.submit', (_, e) => {
     seen.prompts.push({ text: e.text, wait: e.wait })
@@ -153,6 +165,44 @@ test('a repeated idle during the requested compaction does not start a hold on t
   expect(seen.compactions.length).toBe(1)
   expect(seen.spawns).toEqual([])
   expect(await band($)).toContain('on request')
+})
+
+test('in an SDK session (the desktop app) the requested compaction runs as /compact and is shown as requested', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { headless: true })
+  await start($)
+  await $.session.state({ status: 'busy' })
+  await $.tool.run({ tool: TOOL, tool_use_id: 't7', instructions: 'keep the handoff' })
+  await $.session.state({ status: 'idle' })
+  await clock.advance(500)
+  expect(seen.commands).toEqual(['/compact keep the handoff'])
+  await $.session.compact({ trigger: 'manual', instructions: 'keep the handoff', messages: [SUMMARY] } as never)
+  await clock.settle()
+  expect(seen.compactions).toEqual(['keep the handoff'])
+  expect(await band($)).toContain('on request')
+  expect(seen.spawns).toEqual([])
+})
+
+test('a /compact the person types later is not shown as requested', async ($, on) => {
+  const { clock } = engine(on, BIG, { headless: true })
+  await start($)
+  await $.session.state({ status: 'busy' })
+  await $.tool.run({ tool: TOOL, tool_use_id: 't8' })
+  await $.session.state({ status: 'idle' })
+  await clock.advance(2_000) // our /compact has run and found nothing to compact
+  await person($, '/compact')
+  await $.session.compact({ trigger: 'manual', messages: [SUMMARY] } as never)
+  await clock.settle()
+  expect(await band($) ?? '').not.toContain('on request')
+})
+
+test('when /compact cannot run, the failure is shown', async ($, on) => {
+  const { clock } = engine(on, { tokens: 50_000, ttl: '1h' }, { headless: true, commandFails: true })
+  await start($)
+  await $.session.state({ status: 'busy' })
+  await $.tool.run({ tool: TOOL, tool_use_id: 't9' })
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(await band($)).toContain('Could not compact')
 })
 
 // --- keeping the laptop awake ---
