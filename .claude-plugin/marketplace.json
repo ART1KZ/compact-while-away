@@ -1,5 +1,13 @@
 {
   "name": "compact-while-away",
-  "owner": { "name": "ART1KZ" },
-  "plugins": [{ "name": "compact-while-away", "source": "./" }]
+  "owner": {
+    "name": "ART1KZ"
+  },
+  "plugins": [
+    {
+      "name": "compact-while-away",
+      "source": "./"
+    }
+  ],
+  "description": "compact-while-away: idle compaction that survives laptop sleep, on-request compaction and a usage-limit wrap-up for Claude Code."
 }

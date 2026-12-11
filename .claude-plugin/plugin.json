@@ -3,7 +3,15 @@
   "version": "0.1.0",
   "description": "Keeps a Windows laptop awake until Claude Code's idle compaction runs, lets the agent compact its session after a turn when you ask, and tells a working agent to wrap up near the five-hour limit.",
   "license": "MIT",
-  "keywords": ["claude-code", "claude-mods", "compaction", "idle-compaction", "prompt-cache", "usage-limit", "windows"],
+  "keywords": [
+    "claude-code",
+    "claude-mods",
+    "compaction",
+    "idle-compaction",
+    "prompt-cache",
+    "usage-limit",
+    "windows"
+  ],
   "types": "./types/index.d.ts",
   "userConfig": {
     "power": {
@@ -11,7 +19,10 @@
       "title": "Keep awake on",
       "description": "ac (default): hold the laptop awake for idle compaction only on AC power. always: on battery too.",
       "default": "ac",
-      "options": ["ac", "always"]
+      "options": [
+        "ac",
+        "always"
+      ]
     },
     "minTokens": {
       "type": "number",
@@ -41,7 +52,13 @@
       "title": "Language",
       "description": "Language of the row above the prompt and of the notice sent to Claude.",
       "default": "en",
-      "options": ["en", "ru"]
+      "options": [
+        "en",
+        "ru"
+      ]
     }
+  },
+  "author": {
+    "name": "ART1KZ"
   }
 }
