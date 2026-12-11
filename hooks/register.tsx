@@ -7,6 +7,8 @@ import { copy, fmtTime, holdPlan, limitCrossed, type CompactKind, type Lang } fr
 const PLUGIN = 'compact-while-away'
 const TOOL_NAME = 'compact_session'
 const MIN = 60_000
+/** Prompt origins that are the person's own words; anything else (notifications, peers, plugins) is not. */
+const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge', 'sdk']
 
 const notice = atom({ plugin: 'compact-while-away', key: 'notice' } as const, null as Notice | null)
 
@@ -30,12 +32,19 @@ type Ctx = {
   holdMinutes: number
   limitPercent: number
   status: Status
+  /** A main-conversation turn is running (between turn.start and turn.complete). */
+  inMainTurn: boolean
+  /** The person wrote since the last idle edge: a compaction now is theirs, not "while away". */
+  personSinceIdle: boolean
   /** A compaction the tool queued, run once the turn has ended. */
   queued: { instructions?: string } | null
-  /** After a compaction the last request's size is stale until the next turn: hold nothing until then. */
+  /** A compaction happened since the person last wrote: the last request's size is stale. */
   compactedSinceTurn: boolean
   hold: Hold | null
-  arming: boolean
+  /** Bumped by everything that makes a pending arm() moot (release, compaction, the person writing). */
+  gen: number
+  /** Idle handling runs one at a time, in order. */
+  idleChain: Promise<void>
   warnedKey: string | null
   isWindows: boolean | null
 }
@@ -49,12 +58,21 @@ async function clearHoldNotice($: EngineInterface) {
   if (current?.kind === 'hold') await setNotice($, null)
 }
 
+/** Writes a hold row only while that hold is still the current one; a row written after release is taken back. */
+async function setHoldNotice($: EngineInterface, c: Ctx, mine: Hold, text: string) {
+  if (c.hold !== mine) return
+  await setNotice($, { kind: 'hold', text })
+  if (c.hold !== mine) await clearHoldNotice($)
+}
+
 async function release($: EngineInterface, c: Ctx) {
+  c.gen += 1
   const h = c.hold
   if (!h) return
   c.hold = null
   h.timer.cancel()
-  // Killing the helper ends the power request; nothing else waits on it.
+  // The helper's heartbeat lets watchHelper see the hold is gone and leave its loop, which kills the
+  // child; stopping the stream here as well covers a child that has gone quiet.
   void h.stop().catch(() => {})
   await clearHoldNotice($)
 }
@@ -73,8 +91,8 @@ async function watchHelper($: EngineInterface, c: Ctx, child: Child, mine: Hold)
     for await (const chunk of child) {
       if (c.hold !== mine) break
       const text = String(chunk.text ?? '')
-      if (text.includes('paused-battery')) await setNotice($, { kind: 'hold', text: c.t.holdingOnBattery(until) })
-      else if (text.includes('holding')) await setNotice($, { kind: 'hold', text: c.t.holding(until) })
+      if (text.includes('paused-battery')) await setHoldNotice($, c, mine, c.t.holdingOnBattery(until))
+      else if (text.includes('holding')) await setHoldNotice($, c, mine, c.t.holding(until))
     }
   } catch (err) {
     $.ui.log(`hold helper failed: ${String(err)}`, { to: 'debug' })
@@ -88,15 +106,17 @@ async function watchHelper($: EngineInterface, c: Ctx, child: Child, mine: Hold)
 }
 
 async function arm($: EngineInterface, c: Ctx) {
-  if (c.hold || c.arming || c.compactedSinceTurn || c.status !== 'idle') return
-  c.arming = true
+  if (c.hold || c.compactedSinceTurn || c.status !== 'idle') return
+  const gen = c.gen
   try {
     if (!(await isWindows($, c))) return
     const usage = await $.session.usage()
     const now = await $.clock.now()
+    const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
     const cache = usage.promptCache
     const plan = holdPlan({
       tokens: usage.context.tokens,
+      recacheTokens: cache?.recacheTokens,
       ttl: cache?.ttl,
       isWarm: cache?.isWarm,
       expiresAt: cache?.expiresAt,
@@ -104,41 +124,26 @@ async function arm($: EngineInterface, c: Ctx) {
       minTokens: c.minTokens,
       holdMinutes: c.holdMinutes,
     })
-    if (!plan.hold || c.status !== 'idle' || c.hold) return
+    // Anything that happened during the awaits above (a compaction, a release, the person) wins.
+    if (!plan.hold || gen !== c.gen || c.hold || c.compactedSinceTurn || c.status !== 'idle') return
 
     const until = plan.until
+    const parentPid = env.CLAUDE_PID && /^\d+$/.test(env.CLAUDE_PID) ? env.CLAUDE_PID : '0'
     const argv = [
-      'powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',
       '-File', `${$.plugin.root}/scripts/hold-awake.ps1`,
       '-MaxMinutes', String(Math.ceil((until - now) / MIN) + 1),
+      '-ParentPid', parentPid,
       ...(c.acOnly ? ['-AcOnly'] : []),
     ]
     const child = $.process.spawn({ argv })
     const timer = $.clock.after(Math.max(0, until - now), () => { void release($, c) })
     const mine: Hold = { stop: async () => { await child.return?.(undefined as never) }, until, timer }
     c.hold = mine
-    await setNotice($, { kind: 'hold', text: c.t.holding(fmtTime(until)) })
+    await setHoldNotice($, c, mine, c.t.holding(fmtTime(until)))
     void watchHelper($, c, child, mine)
   } catch (err) {
     $.ui.log(`could not arm the hold: ${String(err)}`, { to: 'debug' })
-  } finally {
-    c.arming = false
-  }
-}
-
-async function runQueued($: EngineInterface, c: Ctx) {
-  const q = c.queued
-  if (!q) return
-  c.queued = null
-  try {
-    const result = await $.session.compact(q.instructions ? { instructions: q.instructions } : {})
-    if (result.skip !== undefined) {
-      await setNotice($, { kind: 'error', text: c.t.failed(result.skip) })
-      return
-    }
-    await afterCompaction($, c, 'request', result.tokensBefore, result.tokensAfter)
-  } catch (err) {
-    await setNotice($, { kind: 'error', text: c.t.failed(err instanceof Error ? err.message : String(err)) })
   }
 }
 
@@ -152,9 +157,36 @@ async function afterCompaction($: EngineInterface, c: Ctx, kind: CompactKind | n
   }
 }
 
+async function runQueued($: EngineInterface, c: Ctx) {
+  const q = c.queued
+  if (!q) return
+  c.queued = null
+  // Set before the call, so a hold armed meanwhile cannot read the size from before this compaction.
+  const wasCompacted = c.compactedSinceTurn
+  c.compactedSinceTurn = true
+  c.gen += 1
+  try {
+    const result = await $.session.compact(q.instructions ? { instructions: q.instructions } : {})
+    if (result.skip !== undefined) {
+      c.compactedSinceTurn = wasCompacted
+      await setNotice($, { kind: 'error', text: c.t.failed(result.skip) })
+      return
+    }
+    await afterCompaction($, c, 'request', result.tokensBefore, result.tokensAfter)
+  } catch (err) {
+    c.compactedSinceTurn = wasCompacted
+    await setNotice($, { kind: 'error', text: c.t.failed(err instanceof Error ? err.message : String(err)) })
+  }
+}
+
 async function onIdle($: EngineInterface, c: Ctx) {
+  if (c.status !== 'idle') return
   await runQueued($, c)
   await arm($, c)
+}
+
+function queueIdle($: EngineInterface, c: Ctx) {
+  c.idleChain = c.idleChain.then(() => onIdle($, c)).catch(() => {})
 }
 
 async function warnLimit($: EngineInterface, c: Ctx, percent: number) {
@@ -163,6 +195,14 @@ async function warnLimit($: EngineInterface, c: Ctx, percent: number) {
   } catch (err) {
     $.ui.log(`limit notice failed: ${String(err)}`, { to: 'debug' })
   }
+}
+
+async function onPersonPrompt($: EngineInterface, c: Ctx) {
+  c.personSinceIdle = true
+  c.compactedSinceTurn = false
+  await release($, c)
+  const current = await read($, notice)
+  if (current) await setNotice($, null)
 }
 
 async function registerTool($: EngineInterface) {
@@ -189,10 +229,13 @@ export const register: Register = (on, options) => {
     holdMinutes: Math.min(180, Math.max(1, Number(options.holdMinutes) || 70)),
     limitPercent: options.limitPercent === undefined ? 95 : Number(options.limitPercent),
     status: 'idle',
+    inMainTurn: false,
+    personSinceIdle: false,
     queued: null,
     compactedSinceTurn: false,
     hold: null,
-    arming: false,
+    gen: 0,
+    idleChain: Promise.resolve(),
     warnedKey: null,
     isWindows: null,
   }
@@ -202,6 +245,12 @@ export const register: Register = (on, options) => {
     // A reload starts over with no helper: a hold row left from before is stale.
     await clearHoldNotice($)
     await registerTool($)
+    // A (re)load hears no idle edge for a session already idle: read the state and act on it.
+    const info = await $.session.info().catch(() => null)
+    if (info?.state?.status === 'idle') {
+      c.status = 'idle'
+      queueIdle($, c)
+    }
     return started
   })
 
@@ -217,29 +266,37 @@ export const register: Register = (on, options) => {
   on('session.state', async ($, e, next) => {
     const result = await next(e)
     c.status = e.status
-    if (e.status === 'idle') void onIdle($, c)
-    else void release($, c)
+    if (e.status === 'idle') {
+      c.personSinceIdle = false
+      queueIdle($, c)
+    }
+    // Busy alone does not release: a background agent or the idle compaction itself is busy too.
+    // The person writing, a compaction, the deadline and the session's end release the hold.
     return result
   })
 
   on('prompt.submit', async ($, e, next) => {
-    const isOurs = e.origin?.kind === 'plugin' && e.origin.name === PLUGIN
-    if (!isOurs) {
-      c.compactedSinceTurn = false
-      const current = await read($, notice)
-      if (current && current.kind !== 'hold') await setNotice($, null)
-    }
+    if (PERSON_ORIGINS.includes(e.origin?.kind ?? '')) await onPersonPrompt($, c)
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) c.inMainTurn = true
+    return next(e)
+  })
+
   on('turn.complete', async ($, e, next) => {
-    if (!e.agentId) c.compactedSinceTurn = false
+    if (!e.agentId) {
+      c.inMainTurn = false
+      // The idle edge may come before the turn's end: try again now that the turn is over.
+      if (c.status === 'idle') queueIdle($, c)
+    }
     return next(e)
   })
 
   // The mod's own compaction (trigger `plugin`) is handled where it is made, in runQueued.
   on('session.compact', { trigger: ['auto', 'manual'] }, async ($, e, next) => {
-    const wasAway = c.hold !== null || c.status === 'idle'
+    const wasAway = !c.personSinceIdle && !c.inMainTurn
     const result = await next(e)
     if (e.agentId || result.skip !== undefined) return result
     const kind: CompactKind | null = e.trigger === 'auto' && wasAway ? 'away' : null
@@ -249,7 +306,8 @@ export const register: Register = (on, options) => {
 
   on('session.measure', async ($, e, next) => {
     const result = await next(e)
-    if (c.status === 'busy' && e.rateLimits?.length) {
+    // Only a running main turn is told: the notice must join it, never start a turn of its own.
+    if (c.inMainTurn && e.rateLimits?.length) {
       const check = limitCrossed(e.rateLimits, c.limitPercent, c.warnedKey)
       if (check.crossed) {
         c.warnedKey = check.key

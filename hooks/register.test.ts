@@ -9,46 +9,67 @@ const SUMMARY = { role: 'user' as const, text: 'summary', toolUses: [] }
 
 type Engine = Parameters<TestBody>[0]
 type On = Parameters<TestBody>[1]
+type Usage = { tokens?: number; ttl?: '5m' | '1h'; isWarm?: boolean; expiresAt?: number; stale?: boolean }
 
-/** Stands for the engine beneath the mod: usage, machine, clock, tool registry, compaction, spawn, prompts. */
-function engine(on: On, usage: { tokens?: number; ttl?: '5m' | '1h'; isWarm?: boolean; expiresAt?: number }, compactSkip?: string) {
-  const seen = { compactions: [] as (string | undefined)[], spawns: [] as string[][], prompts: [] as { text: string; wait?: boolean }[] }
-  let releaseSpawn: () => void = () => {}
+/** Stands for the engine beneath the mod: usage, machine, clock, tool registry, compaction, spawn, prompts, turns. */
+function engine(on: On, usage: Usage, opts: { compactSkip?: string; compactDelayMs?: number } = {}) {
+  const seen = {
+    compactions: [] as (string | undefined)[],
+    spawns: [] as string[][],
+    killed: 0,
+    prompts: [] as { text: string; wait?: boolean }[],
+  }
   on('tool.register', (_, e) => ({ value: { tool: `mcp__compact-while-away__${e.name}` } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   const clock = mock.clock(on, { now: NOW })
   on('session.machine', () => ({ value: { sysname: 'Windows_NT', release: '10.0.26300', machine: 'x86_64', packageManagers: [], runtimes: [] } }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PID: '4242' } }))
   on('session.usage', () => ({
     value: {
       startedAt: NOW - 60 * MIN,
       context: { tokens: usage.tokens, window: 1_000_000 },
       rateLimits: [],
-      promptCache: usage.ttl ? { ttl: usage.ttl, isWarm: usage.isWarm ?? true, expiresAt: usage.expiresAt } : undefined,
+      promptCache: usage.ttl
+        ? { ttl: usage.ttl, isWarm: usage.isWarm ?? true, expiresAt: usage.expiresAt, recacheTokens: usage.stale ? undefined : usage.tokens }
+        : undefined,
     },
   }))
   on('session.state', (_, e) => ({ status: e.status }))
   on('session.measure', (_, e) => ({ changed: e.changed }))
-  on('session.compact', (_, e) => {
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('session.compact', async (_, e) => {
     seen.compactions.push(e.instructions)
-    if (compactSkip) return { skip: compactSkip }
+    if (opts.compactDelayMs) await clock.sleep(opts.compactDelayMs)
+    if (opts.compactSkip) return { skip: opts.compactSkip }
     return { messages: [SUMMARY], tokensBefore: 312_000, tokensAfter: 41_000 }
   })
+  // The helper prints a heartbeat every 15 s, as hold-awake.ps1 does; leaving the loop kills it.
   on('process.spawn', async function* (_, e) {
     seen.spawns.push([...e.argv])
-    yield { stream: 'stdout', text: 'holding\r\n' }
-    await new Promise<void>(resolve => { releaseSpawn = resolve })
-    return { value: { code: 0, signal: null } }
+    try {
+      for (;;) {
+        yield { stream: 'stdout' as const, text: 'holding\r\n' }
+        await clock.sleep(15_000)
+      }
+    } finally {
+      seen.killed += 1
+    }
   })
   on('prompt.submit', (_, e) => {
     seen.prompts.push({ text: e.text, wait: e.wait })
     return { text: e.text }
   })
-  return { seen, clock, end: () => releaseSpawn() }
+  return { seen, clock }
 }
-
 
 async function start($: Engine) {
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+}
+
+/** The person types and sends a prompt. */
+async function person($: Engine, text = 'next task') {
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
 }
 
 async function band($: Engine) {
@@ -58,10 +79,13 @@ async function band($: Engine) {
   return row?.text
 }
 
-test('the tool only queues; the compaction runs once the turn has ended', async ($, on) => {
-  const { seen, clock } = engine(on, { tokens: 300_000, ttl: '1h' })
-  await start($)
+const BIG: Usage = { tokens: 300_000, ttl: '1h', expiresAt: NOW + 58 * MIN }
 
+// --- compaction on request ---
+
+test('the tool only queues; the compaction runs once the turn has ended', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
   await $.session.state({ status: 'busy' })
   const answer = await $.tool.run({ tool: TOOL, tool_use_id: 't1', instructions: 'keep the handoff' })
   expect(JSON.stringify(answer)).toContain('queued')
@@ -74,7 +98,7 @@ test('the tool only queues; the compaction runs once the turn has ended', async 
 })
 
 test('a compaction notice stays until the person writes again', async ($, on) => {
-  const { clock } = engine(on, { tokens: 300_000, ttl: '1h' })
+  const { clock } = engine(on, { tokens: 50_000, ttl: '1h' })
   await start($)
   await $.session.state({ status: 'busy' })
   await $.tool.run({ tool: TOOL, tool_use_id: 't2' })
@@ -82,108 +106,23 @@ test('a compaction notice stays until the person writes again', async ($, on) =>
   await clock.settle()
   expect(await band($)).toContain('compacted')
 
-  await $.prompt.submit({ text: 'next task', wait: false, origin: { kind: 'composer' } })
+  await person($)
   expect(await band($)).toBeUndefined()
 })
 
-test('a big warm conversation is held awake on AC once idle, and only once', async ($, on) => {
-  const { seen, clock, end } = engine(on, { tokens: 300_000, ttl: '1h', expiresAt: NOW + 58 * MIN })
-  await start($)
-  await $.session.state({ status: 'idle' })
-  await $.session.state({ status: 'idle' })
-  await clock.settle()
-
-  expect(seen.spawns.length).toBe(1)
-  expect(seen.spawns[0]).toContain('-AcOnly')
-  expect(seen.spawns[0]?.join(' ')).toContain('hold-awake.ps1')
-  expect(await band($)).toContain('Waiting for idle compaction')
-  end()
-})
-
-test('a small conversation is not held', async ($, on) => {
-  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
-  await start($)
-  await $.session.state({ status: 'idle' })
-  await clock.settle()
-  expect(seen.spawns).toEqual([])
-})
-
-test('idle compaction while away shows the away notice and ends the hold', async ($, on) => {
-  const { seen, clock, end } = engine(on, { tokens: 300_000, ttl: '1h' })
-  await start($)
-  await $.session.state({ status: 'idle' })
-  await clock.settle()
-  expect(seen.spawns.length).toBe(1)
-
-  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
-  expect(await band($)).toContain('while you were away')
-
-  // stale size after a compaction must not start a new hold
-  await $.session.state({ status: 'idle' })
-  await clock.settle()
-  expect(seen.spawns.length).toBe(1)
-  end()
-})
-
-test('a manual /compact gets no notice', async ($, on) => {
+test('a notification that is not the person does not clear the notice', async ($, on) => {
   const { clock } = engine(on, { tokens: 50_000, ttl: '1h' })
   await start($)
-  await $.session.compact({ trigger: 'manual', messages: [SUMMARY] })
-  expect(await band($)).toBeUndefined()
-})
-
-test('the limit notice enters a running turn once per window', async ($, on) => {
-  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
-  await start($)
-  const limits = (p: number) => ({ context: { window: 1_000_000 }, rateLimits: [{ kind: 'five_hour', percentUsed: p, resetsAt: '2026-12-12T18:00:00Z' }], changed: ['rateLimits' as const] })
-
   await $.session.state({ status: 'busy' })
-  await $.session.measure(limits(94))
-  await $.session.measure(limits(95.5))
-  await $.session.measure(limits(97))
-  await clock.settle()
-
-  const ours = seen.prompts.filter(p => p.text.includes('compact_session'))
-  expect(ours.length).toBe(1)
-  expect(ours[0]?.wait).toBe(false)
-})
-
-test('no limit notice while idle', async ($, on) => {
-  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
-  await start($)
-  await $.session.state({ status: 'idle' })
-  await $.session.measure({ context: { window: 1_000_000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 99 }], changed: ['rateLimits'] })
-  await clock.settle()
-  expect(seen.prompts.filter(p => p.text.includes('compact_session'))).toEqual([])
-})
-
-test('the hold ends by itself at its deadline', async ($, on) => {
-  const { seen, clock, end } = engine(on, { tokens: 300_000, ttl: '1h', expiresAt: NOW + 58 * MIN })
-  await start($)
+  await $.tool.run({ tool: TOOL, tool_use_id: 't5' })
   await $.session.state({ status: 'idle' })
   await clock.settle()
-  expect(seen.spawns.length).toBe(1)
-  expect(await band($)).toContain('Waiting')
-
-  await clock.advance(62 * MIN)
-  expect(await band($)).toBeUndefined()
-  end()
-})
-
-test('the person writing ends the hold', async ($, on) => {
-  const { seen, clock, end } = engine(on, { tokens: 300_000, ttl: '1h' })
-  await start($)
-  await $.session.state({ status: 'idle' })
-  await clock.settle()
-  expect(seen.spawns.length).toBe(1)
-  await $.session.state({ status: 'busy' })
-  await clock.settle()
-  expect(await band($)).toBeUndefined()
-  end()
+  await $.prompt.submit({ text: 'shell finished', wait: true, origin: { kind: 'task-notification' } } as never)
+  expect(await band($)).toContain('compacted')
 })
 
 test('a failed queued compaction shows the failure and does not retry', async ($, on) => {
-  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' }, 'nothing to compact')
+  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' }, { compactSkip: 'nothing to compact' })
   await start($)
   await $.session.state({ status: 'busy' })
   await $.tool.run({ tool: TOOL, tool_use_id: 't3' })
@@ -200,4 +139,191 @@ test('a subagent cannot queue a compaction', async ($, on) => {
   await start($)
   const answer = await $.tool.run({ tool: TOOL, tool_use_id: 't4', agentId: 'a1' })
   expect(JSON.stringify(answer)).toContain('Only the main conversation')
+})
+
+test('a repeated idle during the requested compaction does not start a hold on the old size', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { compactDelayMs: 2_000 })
+  await start($)
+  await $.session.state({ status: 'busy' })
+  await $.tool.run({ tool: TOOL, tool_use_id: 't6' })
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await $.session.state({ status: 'idle' })
+  await clock.advance(3_000)
+  expect(seen.compactions.length).toBe(1)
+  expect(seen.spawns).toEqual([])
+  expect(await band($)).toContain('on request')
+})
+
+// --- keeping the laptop awake ---
+
+test('a big warm conversation is held awake on AC once idle, and only once', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+
+  expect(seen.spawns.length).toBe(1)
+  expect(seen.spawns[0]).toContain('-AcOnly')
+  expect(seen.spawns[0]).toContain('4242')
+  expect(seen.spawns[0]?.join(' ')).toContain('hold-awake.ps1')
+  expect(await band($)).toContain('Waiting for idle compaction')
+})
+
+test('a small conversation is not held', async ($, on) => {
+  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns).toEqual([])
+})
+
+test('a size the engine marks stale (right after a compaction) is not held', async ($, on) => {
+  const { seen, clock } = engine(on, { ...BIG, stale: true })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns).toEqual([])
+})
+
+test('the person writing ends the hold and kills the helper', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+
+  await person($)
+  await clock.advance(16_000)
+  expect(seen.killed).toBe(1)
+  expect(await band($)).toBeUndefined()
+
+  // the next idle edge may hold again, with one helper only
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(2)
+})
+
+test('the hold ends by itself at its deadline and kills the helper', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(await band($)).toContain('Waiting')
+
+  await clock.advance(62 * MIN)
+  expect(await band($)).toBeUndefined()
+  expect(seen.killed).toBe(1)
+})
+
+test('a busy session without the person (background agent, the compaction itself) keeps the hold', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await $.session.state({ status: 'busy' })
+  await clock.advance(16_000)
+  expect(seen.killed).toBe(0)
+  expect(await band($)).toContain('Waiting')
+})
+
+test('idle compaction while away shows the away notice and ends the hold', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+
+  await $.session.state({ status: 'busy' })
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
+  await clock.advance(16_000)
+  expect(await band($)).toContain('while you were away')
+  expect(seen.killed).toBe(1)
+
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+})
+
+test('auto-compaction during the person\'s turn gets no notice', async ($, on) => {
+  const { clock } = engine(on, { tokens: 50_000, ttl: '1h' })
+  await start($)
+  await person($)
+  await $.session.state({ status: 'busy' })
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
+  await clock.settle()
+  expect(await band($)).toBeUndefined()
+})
+
+test('a manual /compact gets no notice', async ($, on) => {
+  engine(on, { tokens: 50_000, ttl: '1h' })
+  await start($)
+  await $.session.compact({ trigger: 'manual', messages: [SUMMARY] })
+  expect(await band($)).toBeUndefined()
+})
+
+test('a turn ending after the idle edge still arms the hold', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await person($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await $.turn.complete({ text: 'done', turnId: 'x' } as never)
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+})
+
+// --- usage limit ---
+
+const limits = (p: number) => ({
+  context: { window: 1_000_000 },
+  rateLimits: [{ kind: 'five_hour', percentUsed: p, resetsAt: '2026-12-12T18:00:00Z' }],
+  changed: ['rateLimits' as const],
+})
+
+test('the limit notice enters a running turn once per window', async ($, on) => {
+  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
+  await start($)
+  await $.turn.start({ text: 'work', turnId: 'u1' })
+  await $.session.state({ status: 'busy' })
+  await $.session.measure(limits(94))
+  await $.session.measure(limits(95.5))
+  await $.session.measure(limits(97))
+  await clock.settle()
+
+  const ours = seen.prompts.filter(p => p.text.includes('compact_session'))
+  expect(ours.length).toBe(1)
+  expect(ours[0]?.wait).toBe(false)
+})
+
+test('no limit notice while idle', async ($, on) => {
+  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await $.session.measure(limits(99))
+  await clock.settle()
+  expect(seen.prompts.filter(p => p.text.includes('compact_session'))).toEqual([])
+})
+
+test('no limit notice when only a background agent is busy, and it is not used up', async ($, on) => {
+  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
+  await start($)
+  await $.session.state({ status: 'busy' })
+  await $.session.measure(limits(99))
+  await clock.settle()
+  expect(seen.prompts.filter(p => p.text.includes('compact_session'))).toEqual([])
+
+  await $.turn.start({ text: 'work', turnId: 'u2' })
+  await $.session.measure(limits(99))
+  await clock.settle()
+  expect(seen.prompts.filter(p => p.text.includes('compact_session')).length).toBe(1)
+})
+
+test('a reload while the session is idle arms the hold without waiting for another turn', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  on('session.info', () => ({ value: { state: { status: 'idle' } } }) as never)
+  await start($)
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
 })

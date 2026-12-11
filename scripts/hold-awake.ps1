@@ -1,8 +1,10 @@
 # Holds a Windows "system required" power request while it runs, so the machine does not
 # idle-sleep (the display still turns off). Started and killed by compact-while-away.
-# Exits by itself after -MaxMinutes, and clears the request on any exit.
+# Prints its state every 15 s (the mod reads it as a heartbeat), exits by itself after
+# -MaxMinutes or once the Claude Code process -ParentPid is gone, and clears the request on exit.
 param(
   [int]$MaxMinutes = 70,
+  [int]$ParentPid = 0,
   [switch]$AcOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -17,22 +19,26 @@ $ES_CONTINUOUS = [uint32]'0x80000000'
 $ES_SYSTEM_REQUIRED = [uint32]'0x00000001'
 
 function On-Ac {
-  [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -ne 'Offline'
+  [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -eq 'Online'
+}
+
+function Parent-Alive {
+  if ($ParentPid -le 0) { return $true }
+  $null -ne (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)
 }
 
 $deadline = (Get-Date).AddMinutes($MaxMinutes)
-$state = ''
 try {
   while ((Get-Date) -lt $deadline) {
-    $allowed = (-not $AcOnly) -or (On-Ac)
-    if ($allowed) {
+    if (-not (Parent-Alive)) { [Console]::Out.WriteLine('parent-gone'); break }
+    if ((-not $AcOnly) -or (On-Ac)) {
       [void][CompactWhileAway.Power]::SetThreadExecutionState($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED)
-      $next = 'holding'
+      [Console]::Out.WriteLine('holding')
     } else {
       [void][CompactWhileAway.Power]::SetThreadExecutionState($ES_CONTINUOUS)
-      $next = 'paused-battery'
+      [Console]::Out.WriteLine('paused-battery')
     }
-    if ($next -ne $state) { $state = $next; [Console]::Out.WriteLine($state); [Console]::Out.Flush() }
+    [Console]::Out.Flush()
     Start-Sleep -Seconds 15
   }
   [Console]::Out.WriteLine('expired')

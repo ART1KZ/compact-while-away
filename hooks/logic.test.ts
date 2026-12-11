@@ -7,30 +7,34 @@ const now = 1_000_000_000
 const base = { now, minTokens: 100_000, holdMinutes: 70 }
 
 test('holds a big warm 1h conversation until the cache expiry plus a margin', () => {
-  const plan = holdPlan({ ...base, tokens: 100_000, ttl: '1h', isWarm: true, expiresAt: now + 58 * MIN })
+  const plan = holdPlan({ ...base, tokens: 100_000, recacheTokens: 100_000, ttl: '1h', isWarm: true, expiresAt: now + 58 * MIN })
   expect(plan).toEqual({ hold: true, until: now + 61 * MIN })
 })
 
 test('never holds past holdMinutes, whatever the cache expiry says', () => {
-  const plan = holdPlan({ ...base, tokens: 300_000, ttl: '1h', isWarm: true, expiresAt: now + 200 * MIN })
+  const plan = holdPlan({ ...base, tokens: 300_000, recacheTokens: 300_000, ttl: '1h', isWarm: true, expiresAt: now + 200 * MIN })
   expect(plan).toEqual({ hold: true, until: now + 70 * MIN })
 })
 
 test('without an expiry time holds for holdMinutes', () => {
-  const plan = holdPlan({ ...base, tokens: 300_000, ttl: '1h', isWarm: true })
+  const plan = holdPlan({ ...base, tokens: 300_000, recacheTokens: 300_000, ttl: '1h', isWarm: true })
   expect(plan).toEqual({ hold: true, until: now + 70 * MIN })
 })
 
 test('does not hold a conversation under the minimum', () => {
-  expect(holdPlan({ ...base, tokens: 99_999, ttl: '1h', isWarm: true })).toEqual({ hold: false, reason: 'small' })
+  expect(holdPlan({ ...base, tokens: 99_999, recacheTokens: 99_999, ttl: '1h', isWarm: true })).toEqual({ hold: false, reason: 'small' })
 })
 
 test('does not hold on the five-minute cache', () => {
-  expect(holdPlan({ ...base, tokens: 300_000, ttl: '5m', isWarm: true })).toEqual({ hold: false, reason: 'ttl' })
+  expect(holdPlan({ ...base, tokens: 300_000, recacheTokens: 300_000, ttl: '5m', isWarm: true })).toEqual({ hold: false, reason: 'ttl' })
 })
 
 test('does not hold a cold cache', () => {
-  expect(holdPlan({ ...base, tokens: 300_000, ttl: '1h', isWarm: false })).toEqual({ hold: false, reason: 'cold' })
+  expect(holdPlan({ ...base, tokens: 300_000, recacheTokens: 300_000, ttl: '1h', isWarm: false })).toEqual({ hold: false, reason: 'cold' })
+})
+
+test('does not hold a size the engine marks stale', () => {
+  expect(holdPlan({ ...base, tokens: 300_000, ttl: '1h', isWarm: true })).toEqual({ hold: false, reason: 'stale' })
 })
 
 test('does not hold when the size is unknown', () => {
@@ -38,7 +42,7 @@ test('does not hold when the size is unknown', () => {
 })
 
 test('does not hold when the expiry has already passed', () => {
-  expect(holdPlan({ ...base, tokens: 300_000, ttl: '1h', isWarm: true, expiresAt: now - 5 * MIN })).toEqual({ hold: false, reason: 'cold' })
+  expect(holdPlan({ ...base, tokens: 300_000, recacheTokens: 300_000, ttl: '1h', isWarm: true, expiresAt: now - 5 * MIN })).toEqual({ hold: false, reason: 'cold' })
 })
 
 const fiveHour = (percentUsed: number, resetsAt = '2026-12-12T18:00:00Z') => ({ kind: 'five_hour', percentUsed, resetsAt })

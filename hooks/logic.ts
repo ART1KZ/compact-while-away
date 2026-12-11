@@ -7,6 +7,11 @@ const EXPIRY_MARGIN_MS = 3 * MIN
 export type HoldInput = {
   /** Context tokens of the main conversation's last request. */
   tokens?: number
+  /**
+   * The engine's `promptCache.recacheTokens`: absent from a compaction to the next response,
+   * which is how a stale `tokens` (the size before a compaction) is told apart.
+   */
+  recacheTokens?: number
   ttl?: '5m' | '1h'
   isWarm?: boolean
   /** When the prompt cache expires, in ms since the epoch. */
@@ -16,11 +21,12 @@ export type HoldInput = {
   holdMinutes: number
 }
 
-export type HoldPlan = { hold: true; until: number } | { hold: false; reason: 'small' | 'ttl' | 'cold' | 'unknown' }
+export type HoldPlan = { hold: true; until: number } | { hold: false; reason: 'small' | 'ttl' | 'cold' | 'unknown' | 'stale' }
 
 /** Whether to keep the machine awake for idle compaction, and until when. */
 export function holdPlan(i: HoldInput): HoldPlan {
   if (i.tokens === undefined) return { hold: false, reason: 'unknown' }
+  if (i.recacheTokens === undefined) return { hold: false, reason: 'stale' }
   if (i.tokens < i.minTokens) return { hold: false, reason: 'small' }
   if (i.ttl !== '1h') return { hold: false, reason: 'ttl' }
   if (!i.isWarm || (i.expiresAt !== undefined && i.expiresAt <= i.now)) return { hold: false, reason: 'cold' }
