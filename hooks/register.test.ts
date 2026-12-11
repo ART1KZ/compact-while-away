@@ -327,3 +327,10 @@ test('a reload while the session is idle arms the hold without waiting for anoth
   await clock.settle()
   expect(seen.spawns.length).toBe(1)
 })
+
+test('the tool answers with a plain text result, the shape the engine accepts for a plugin tool', async ($, on) => {
+  engine(on, { tokens: 50_000, ttl: '1h' })
+  await start($)
+  const answer = (await $.tool.run({ tool: TOOL, tool_use_id: 't7' })) as { result?: unknown }
+  expect(typeof answer.result).toBe('string')
+})

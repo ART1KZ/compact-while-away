@@ -260,7 +260,8 @@ export const register: Register = (on, options) => {
     const instructions = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
     const text = c.queued !== null ? c.t.toolDuplicate : c.t.toolQueued
     c.queued = { instructions }
-    return { result: { queued: true }, content: [{ type: 'text', text }] }
+    // A plugin tool's result is text (or content blocks): an object fails the engine's output check.
+    return { result: text }
   }).catch(() => ({ deny: 'compact-while-away could not queue the compaction.' }))
 
   on('session.state', async ($, e, next) => {
