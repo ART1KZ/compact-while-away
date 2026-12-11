@@ -77,7 +77,7 @@ Two related wishes from the same conversation:
 
 ## How (builder's calls)
 
-- Hold helper: `bin/hold-awake.ps1`, started with `$.process.spawn`; it calls
+- Hold helper: `scripts/hold-awake.ps1`, started with `$.process.spawn`; it calls
   `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` every 15 s while allowed
   (AC check with `-AcOnly`), clears it when not, exits by itself after `-MaxMinutes`.
   Killing the spawn stream (`return()`) releases it; the module unloading kills it too.

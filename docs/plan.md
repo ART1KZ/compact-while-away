@@ -4,7 +4,7 @@
 
 **Goal:** A Claude Code mod that keeps a Windows laptop awake until built-in idle compaction runs, lets the agent queue a compaction for after its turn, and tells a working agent to wrap up near the five-hour limit.
 
-**Architecture:** Pure decision functions in `hooks/logic.ts`; event wiring, the hold helper process and the band in `hooks/register.ts`; `bin/hold-awake.ps1` holds the power request while it runs.
+**Architecture:** Pure decision functions in `hooks/logic.ts`; event wiring, the hold helper process and the band in `hooks/register.ts`; `scripts/hold-awake.ps1` holds the power request while it runs.
 
 **Tech Stack:** Claude Code mods API 2.1.345 (`claude-code`, `claude-code/testing`), TypeScript, Windows PowerShell 5.1.
 
@@ -38,7 +38,7 @@ Produces:
 
 - [ ] Tests for each branch above; implement; `claude plugin test` passes.
 
-### Task 2: Hold helper — `bin/hold-awake.ps1`
+### Task 2: Hold helper — `scripts/hold-awake.ps1`
 
 - [ ] `-MaxMinutes [int]`, `-AcOnly [switch]`; P/Invoke `SetThreadExecutionState`; every 15 s: allowed → `0x80000001`, not → `0x80000000`; print state changes; `finally` clears. Verify a 1-minute run exits on its own and prints `holding`.
 
