@@ -28,12 +28,14 @@ Two related wishes from the same conversation:
    for idle compaction (context ≥ `minTokens`, default 100 000), on the 1h cache TTL and the
    cache is warm, hold a Windows "system required" power request so the machine does not
    sleep (the screen still turns off). Release on: any compaction of the main conversation,
-   the session getting busy (the user writes), session end, or `holdMinutes` (default 70)
-   after the hold started. By default hold only on AC power (`power: ac`); `power: always`
+   the person writing a prompt, session end, or `holdMinutes` (default 70) after the hold
+   started. A busy state alone (a background agent, the compaction itself) does not release. By default hold only on AC power (`power: ac`); `power: always`
    holds on battery too.
 2. **Agent-callable compaction.** A tool `compact_session({ instructions? })`. Compaction
    cannot run mid-turn, so the tool queues it and the mod runs `$.session.compact` right after
-   the turn ends. The tool description says to call it only when the user asked for it (or
+   the turn ends. In an SDK session (the desktop app's Code tab) `$.session.compact` is not
+   offered yet; there the mod runs `/compact` through `$.command.run` and marks the manual
+   compaction it makes as its own. The tool description says to call it only when the user asked for it (or
    when the mod's own limit notice asks), as the last action of a turn.
 3. **Usage-limit wrap-up.** When the `five_hour` window reaches `limitPercent` (default 95)
    while the main conversation is busy, inject one notice into the running turn
