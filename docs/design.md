@@ -29,7 +29,9 @@ Two related wishes from the same conversation:
    cache is warm, hold a Windows "system required" power request so the machine does not
    sleep (the screen still turns off). Release on: any compaction of the main conversation,
    the person writing a prompt, session end, or `holdMinutes` (default 70) after the hold
-   started. A busy state alone (a background agent, the compaction itself) does not release. By default hold only on AC power (`power: ac`); `power: always`
+   started, or the end of a main turn that started while holding (re-planned at the next idle,
+   since that turn renewed the cache). A busy state alone (a background agent, the compaction
+   itself) does not release. By default hold only on AC power (`power: ac`); `power: always`
    holds on battery too.
 2. **Agent-callable compaction.** A tool `compact_session({ instructions? })`. Compaction
    cannot run mid-turn, so the tool queues it and the mod runs `$.session.compact` right after

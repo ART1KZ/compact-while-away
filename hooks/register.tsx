@@ -23,7 +23,8 @@ const TOOL_DESCRIPTION =
   '`instructions` says what the summary must keep (the plan, the handoff, open questions, changed files).'
 
 type Status = 'busy' | 'waiting' | 'idle'
-type Hold = { stop: () => Promise<void>; until: number; timer: Timer }
+/** `turnSince`: a main turn started after the hold was armed, so its deadline may be from an old cache expiry. */
+type Hold = { stop: () => Promise<void>; until: number; timer: Timer; turnSince: boolean }
 type Child = ReturnType<EngineInterface['process']['spawn']>
 
 /** One session's state and options; every function below takes it beside `$`. */
@@ -141,7 +142,7 @@ async function arm($: EngineInterface, c: Ctx) {
     ]
     const child = $.process.spawn({ argv })
     const timer = $.clock.after(Math.max(0, until - now), () => { void release($, c) })
-    const mine: Hold = { stop: async () => { await child.return?.(undefined as never) }, until, timer }
+    const mine: Hold = { stop: async () => { await child.return?.(undefined as never) }, until, timer, turnSince: false }
     c.hold = mine
     await setHoldNotice($, c, mine, c.t.holding(fmtTime(until)))
     void watchHelper($, c, child, mine)
@@ -307,7 +308,8 @@ export const register: Register = (on, options) => {
       queueIdle($, c)
     }
     // Busy alone does not release: a background agent or the idle compaction itself is busy too.
-    // The person writing, a compaction, the deadline and the session's end release the hold.
+    // The person writing, a compaction, a main turn's end (re-planned at idle), the deadline and
+    // the session's end release the hold.
     return result
   })
 
@@ -317,7 +319,10 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('turn.start', async ($, e, next) => {
-    if (!e.agentId) c.inMainTurn = true
+    if (!e.agentId) {
+      c.inMainTurn = true
+      if (c.hold) c.hold.turnSince = true
+    }
     return next(e)
   })
 
@@ -328,6 +333,10 @@ export const register: Register = (on, options) => {
       // conversation back. A size still from before it is refused anyway (holdPlan's stale check).
       // The mod's own /compact runs as a turn: its compaction still holds the flag until it is done.
       if (!c.requestPending) c.compactedSinceTurn = false
+      // A turn that started while held (a background task, /loop, a message: not the person, whose
+      // prompt already released it) renewed the cache, so the deadline is from the old expiry.
+      // Let it go; the idle edge plans a new one.
+      if (c.hold?.turnSince) await release($, c)
       // The idle edge may come before the turn's end: try again now that the turn is over.
       if (c.status === 'idle') queueIdle($, c)
     }

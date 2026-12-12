@@ -84,6 +84,11 @@ async function person($: Engine, text = 'next task') {
   await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
 }
 
+/** A main turn ends with an answer, in the shape the engine raises. */
+async function endTurn($: Engine, turnId: string) {
+  await $.turn.complete({ answer: 'done', durationMs: 1_000, isAborted: false, turnId, reason: 'answer' })
+}
+
 async function band($: Engine) {
   const ui = await $.ui.mount({ plugin: 'compact-while-away', surface: 'desktop', component: 'AbovePrompt', props: ABOVE })
   const row = await ui.find({ type: 'Text' })
@@ -221,6 +226,30 @@ test('a big warm conversation is held awake on AC once idle, and only once', asy
   expect(await band($)).toContain('Waiting for idle compaction')
 })
 
+test('a turn the person did not start, while held, moves the hold to the new cache expiry', async ($, on) => {
+  const usage: Usage = { ...BIG }
+  const { seen, clock } = engine(on, usage)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+  expect(seen.spawns[0]).toContain('62') // until NOW+61 min: -MaxMinutes 62
+
+  // Half an hour later a background task finishes and Claude answers it: the cache now lasts longer.
+  await clock.advance(30 * MIN)
+  await $.turn.start({ text: 'background shell finished', turnId: 'b1' })
+  await $.session.state({ status: 'busy' })
+  usage.expiresAt = NOW + 90 * MIN
+  await endTurn($, 'b1')
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+
+  expect(seen.spawns.length).toBe(2)
+  await clock.advance(16_000) // the old helper's next heartbeat finds its hold gone
+  expect(seen.killed).toBe(1)
+  expect(seen.spawns[1]).toContain('64') // until NOW+93 min, from NOW+30: -MaxMinutes 64
+})
+
 test('a small conversation is not held', async ($, on) => {
   const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
   await start($)
@@ -323,7 +352,7 @@ test('a turn ending after the idle edge still arms the hold', async ($, on) => {
   await person($)
   await $.session.state({ status: 'idle' })
   await clock.settle()
-  await $.turn.complete({ text: 'done', turnId: 'x' } as never)
+  await endTurn($, 'x')
   await clock.settle()
   expect(seen.spawns.length).toBe(1)
 })
@@ -336,7 +365,7 @@ test('a conversation that grew back after a mid-turn auto-compaction is held onc
   await $.session.state({ status: 'busy' })
   await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
   // The turn keeps working: later responses report the grown, fresh size (BIG, not stale).
-  await $.turn.complete({ text: 'done', turnId: 'g1' } as never)
+  await endTurn($, 'g1')
   await $.session.state({ status: 'idle' })
   await clock.settle()
   expect(seen.spawns.length).toBe(1)
@@ -349,7 +378,7 @@ test('a compaction at the very end of a turn, with no response after it, is not 
   await $.turn.start({ text: 'task', turnId: 'g2' })
   await $.session.state({ status: 'busy' })
   await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
-  await $.turn.complete({ text: 'done', turnId: 'g2' } as never)
+  await endTurn($, 'g2')
   await $.session.state({ status: 'idle' })
   await clock.settle()
   expect(seen.spawns.length).toBe(0)
