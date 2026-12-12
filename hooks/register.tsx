@@ -40,7 +40,7 @@ type Ctx = {
   personSinceIdle: boolean
   /** A compaction the tool queued, run once the turn has ended. */
   queued: { instructions?: string } | null
-  /** A compaction happened since the person last wrote: the last request's size is stale. */
+  /** A compaction happened since the main turn last ended (or the person last wrote): no hold until then. */
   compactedSinceTurn: boolean
   hold: Hold | null
   /** Bumped by everything that makes a pending arm() moot (release, compaction, the person writing). */
@@ -324,6 +324,10 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     if (!e.agentId) {
       c.inMainTurn = false
+      // A compaction earlier in the turn no longer blocks a hold: the turn may have grown the
+      // conversation back. A size still from before it is refused anyway (holdPlan's stale check).
+      // The mod's own /compact runs as a turn: its compaction still holds the flag until it is done.
+      if (!c.requestPending) c.compactedSinceTurn = false
       // The idle edge may come before the turn's end: try again now that the turn is over.
       if (c.status === 'idle') queueIdle($, c)
     }

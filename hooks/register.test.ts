@@ -328,6 +328,33 @@ test('a turn ending after the idle edge still arms the hold', async ($, on) => {
   expect(seen.spawns.length).toBe(1)
 })
 
+test('a conversation that grew back after a mid-turn auto-compaction is held once the turn ends', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await person($)
+  await $.turn.start({ text: 'long task', turnId: 'g1' })
+  await $.session.state({ status: 'busy' })
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
+  // The turn keeps working: later responses report the grown, fresh size (BIG, not stale).
+  await $.turn.complete({ text: 'done', turnId: 'g1' } as never)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+})
+
+test('a compaction at the very end of a turn, with no response after it, is not held on the old size', async ($, on) => {
+  const { seen, clock } = engine(on, { ...BIG, stale: true })
+  await start($)
+  await person($)
+  await $.turn.start({ text: 'task', turnId: 'g2' })
+  await $.session.state({ status: 'busy' })
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
+  await $.turn.complete({ text: 'done', turnId: 'g2' } as never)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(0)
+})
+
 // --- usage limit ---
 
 const limits = (p: number) => ({
