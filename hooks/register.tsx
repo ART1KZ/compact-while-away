@@ -51,6 +51,8 @@ type Ctx = {
   isWindows: boolean | null
   /** A requested compaction handed to /compact: the `manual` compaction it runs is the mod's. */
   requestPending: boolean
+  /** The mod's own $.session.compact is running: its `plugin` compaction is handled in runQueued. */
+  ownCompacting: boolean
   /** What became of the compaction /compact raised for the mod: null while none was seen. */
   requestOutcome: { skip?: string } | null
 }
@@ -175,7 +177,13 @@ async function runQueued($: EngineInterface, c: Ctx) {
   c.compactedSinceTurn = true
   c.gen += 1
   try {
-    const result = await $.session.compact(q.instructions ? { instructions: q.instructions } : {})
+    c.ownCompacting = true
+    let result
+    try {
+      result = await $.session.compact(q.instructions ? { instructions: q.instructions } : {})
+    } finally {
+      c.ownCompacting = false
+    }
     if (result.skip !== undefined) {
       c.compactedSinceTurn = wasCompacted
       await setNotice($, { kind: 'error', text: c.t.failed(result.skip) })
@@ -296,6 +304,7 @@ export const register: Register = (on, options) => {
     idleChain: Promise.resolve(),
     isWindows: null,
     requestPending: false,
+    ownCompacting: false,
     requestOutcome: null,
   }
 
@@ -366,9 +375,11 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // The mod's own compaction (trigger `plugin`) is handled where it is made, in runQueued;
-  // in an SDK session it runs as /compact, a `manual` one marked by requestPending.
-  on('session.compact', { trigger: ['auto', 'manual'] }, async ($, e, next) => {
+  // The mod's own compaction (trigger `plugin`, while ownCompacting) is handled where it is made, in
+  // runQueued; in an SDK session it runs as /compact, a `manual` one marked by requestPending.
+  // Another plugin's compaction is any other: it ends the hold and gets a row.
+  on('session.compact', { trigger: ['auto', 'manual', 'plugin'] }, async ($, e, next) => {
+    if (e.trigger === 'plugin' && c.ownCompacting) return next(e)
     const wasAway = !c.personSinceIdle && !c.inMainTurn
     const result = await next(e)
     if (e.agentId) return result

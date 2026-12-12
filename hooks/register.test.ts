@@ -328,6 +328,19 @@ test('a turn that starts at the idle edge, before busy arrives, gets no hold unt
   expect(seen.spawns[0]).toContain('71') // capped by holdMinutes at NOW+70 (the old plan was 62)
 })
 
+test('another plugin compacting the conversation ends the hold and shows a row', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+
+  await $.session.compact({ trigger: 'plugin', messages: [SUMMARY] } as never) // another mod's $.session.compact
+  await clock.advance(16_000)
+  expect(seen.killed).toBe(1)
+  expect(await band($)).toContain('Session compacted at')
+})
+
 test('a small conversation is not held', async ($, on) => {
   const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
   await start($)
