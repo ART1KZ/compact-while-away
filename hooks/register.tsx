@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Notice } from '../types'
-import { copy, fmtTime, holdPlan, limitCrossed, type CompactKind, type Lang, type RateLimit } from './logic'
+import { copy, fmtTime, holdPlan, idleThreshold, limitCrossed, type CompactKind, type Lang, type RateLimit } from './logic'
 
 const PLUGIN = 'compact-while-away'
 const TOOL_NAME = 'compact_session'
@@ -51,6 +51,10 @@ type Ctx = {
   isWindows: boolean | null
   /** A requested compaction handed to /compact: the `manual` compaction it runs is the mod's. */
   requestPending: boolean
+  /** A limit crossing waiting for a step that calls a tool (see checkLimit). */
+  pendingLimits: readonly RateLimit[] | null
+  /** The main turn's latest finished step asked for a tool call, so the turn goes on. */
+  stepHasTools: boolean
   /** The mod's own $.session.compact is running: its `plugin` compaction is handled in runQueued. */
   ownCompacting: boolean
   /** What became of the compaction /compact raised for the mod: null while none was seen. */
@@ -125,6 +129,7 @@ async function arm($: EngineInterface, c: Ctx) {
     const usage = await $.session.usage()
     const now = await $.clock.now()
     const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
+    const idleMin = idleThreshold(await $.env.get('CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS').catch(() => undefined))
     const cache = usage.promptCache
     const plan = holdPlan({
       tokens: usage.context.tokens,
@@ -133,7 +138,8 @@ async function arm($: EngineInterface, c: Ctx) {
       isWarm: cache?.isWarm,
       expiresAt: cache?.expiresAt,
       now,
-      minTokens: c.minTokens,
+      // Below Claude Code's own threshold idle compaction never comes: no point holding for it.
+      minTokens: Math.max(c.minTokens, idleMin),
       holdMinutes: c.holdMinutes,
     })
     // Anything that happened during the awaits above (a compaction, a release, the person) wins.
@@ -251,8 +257,24 @@ async function warnLimit($: EngineInterface, c: Ctx, percent: number) {
   }
 }
 
-/** Decides and records inside one `update`, so two module instances across a reload cannot both warn. */
+/**
+ * A crossing seen at session.measure waits for a step whose response calls a tool: only then is a
+ * turn running for the notice to join. Sent on a text-only last response, it would start a turn of
+ * its own once this one ended. Dropped at the turn's end, and the window is marked warned only once
+ * the notice goes out, so the next working turn is told.
+ */
 async function checkLimit($: EngineInterface, c: Ctx, limits: readonly RateLimit[]) {
+  const check = limitCrossed(limits, c.limitPercent, await read($, warnedUntil), await $.clock.now())
+  if (!check.crossed) return
+  c.pendingLimits = limits
+  if (c.stepHasTools) await deliverLimit($, c)
+}
+
+/** Decides and records inside one `update`, so two module instances across a reload cannot both warn. */
+async function deliverLimit($: EngineInterface, c: Ctx) {
+  const limits = c.pendingLimits
+  if (!limits) return
+  c.pendingLimits = null
   const now = await $.clock.now()
   let percent: number | null = null
   await update($, warnedUntil, prev => {
@@ -304,6 +326,8 @@ export const register: Register = (on, options) => {
     idleChain: Promise.resolve(),
     isWindows: null,
     requestPending: false,
+    pendingLimits: null,
+    stepHasTools: false,
     ownCompacting: false,
     requestOutcome: null,
   }
@@ -354,13 +378,28 @@ export const register: Register = (on, options) => {
       // A plan being made right now is for the size before this turn.
       c.gen += 1
       if (c.hold) c.hold.turnSince = true
+      c.stepHasTools = false
     }
     return next(e)
+  })
+
+  // Each model request of a main turn: whether its response calls a tool decides whether the turn
+  // goes on, and so whether a waiting limit notice can join it.
+  on('turn.step', async function* ($, e, next) {
+    if (e.agentId) return yield* next(e)
+    c.stepHasTools = false
+    const result = yield* next(e)
+    c.stepHasTools = result.toolUses.length > 0
+    if (c.stepHasTools && c.pendingLimits) await deliverLimit($, c).catch(() => {})
+    return result
   })
 
   on('turn.complete', async ($, e, next) => {
     if (!e.agentId) {
       c.inMainTurn = false
+      // A crossing no step could deliver waits for the next working turn (its window stays unwarned).
+      c.pendingLimits = null
+      c.stepHasTools = false
       // A compaction earlier in the turn no longer blocks a hold: the turn may have grown the
       // conversation back. A size still from before it is refused anyway (holdPlan's stale check).
       // The mod's own /compact runs as a turn: its compaction still holds the flag until it is done.
@@ -393,7 +432,8 @@ export const register: Register = (on, options) => {
 
   on('session.measure', async ($, e, next) => {
     const result = await next(e)
-    // Only a running main turn is told: the notice must join it, never start a turn of its own.
+    // Only a running main turn is told, and only once a step calls a tool (checkLimit): the notice
+    // must join a turn, never start one of its own.
     if (c.inMainTurn && e.rateLimits?.length) await checkLimit($, c, e.rateLimits).catch(() => {})
     return result
   })

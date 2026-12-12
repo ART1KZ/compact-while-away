@@ -12,7 +12,11 @@ type On = Parameters<TestBody>[1]
 type Usage = { tokens?: number; ttl?: '5m' | '1h'; isWarm?: boolean; expiresAt?: number; stale?: boolean }
 
 /** Stands for the engine beneath the mod: usage, machine, clock, tool registry, compaction, spawn, prompts, turns. */
-function engine(on: On, usage: Usage, opts: { compactSkip?: string; compactDelayMs?: number; headless?: boolean; commandFails?: boolean } = {}) {
+function engine(
+  on: On,
+  usage: Usage,
+  opts: { compactSkip?: string; compactDelayMs?: number; headless?: boolean; commandFails?: boolean; idleMin?: string | null } = {},
+) {
   const seen = {
     compactions: [] as (string | undefined)[],
     commands: [] as string[],
@@ -25,6 +29,12 @@ function engine(on: On, usage: Usage, opts: { compactSkip?: string; compactDelay
   const clock = mock.clock(on, { now: NOW })
   on('session.machine', () => ({ value: { sysname: 'Windows_NT', release: '10.0.26300', machine: 'x86_64', packageManagers: [], runtimes: [] } }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PID: '4242' } }))
+  // Claude Code's own idle-compaction threshold; the README's recommended setup lowers it to 100k.
+  on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS' ? (opts.idleMin === undefined ? '100000' : opts.idleMin ?? undefined) : undefined }) as never)
+  // A model request of the turn: a step on model 'tools' asks for a tool call, so the turn goes on.
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: e.model === 'tools' ? '' : 'done', toolUses: e.model === 'tools' ? [{ name: 'Bash', input: {} }] : [], stopReason: e.model === 'tools' ? 'tool_use' : 'end_turn', usage: null } as never
+  })
   on('session.usage', () => ({
     value: {
       startedAt: NOW - 60 * MIN,
@@ -82,6 +92,13 @@ async function start($: Engine) {
 /** The person types and sends a prompt. */
 async function person($: Engine, text = 'next task') {
   await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+}
+
+/** One model request of a main turn: `tools` when its response calls a tool (the turn goes on). */
+async function step($: Engine, turnId: string, index: number, kind: 'tools' | 'text') {
+  const stream = $.turn.step({ turnId, index, model: kind, messageCount: 1 } as never)
+  for await (const _ of stream) { /* drain */ }
+  return stream.result
 }
 
 /** A main turn ends with an answer, in the shape the engine raises. */
@@ -341,6 +358,22 @@ test('another plugin compacting the conversation ends the hold and shows a row',
   expect(await band($)).toContain('Session compacted at')
 })
 
+test('without a lowered idle-compaction threshold, a conversation under 200k is not held', async ($, on) => {
+  const { seen, clock } = engine(on, { ...BIG, tokens: 150_000 }, { idleMin: null })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(0)
+})
+
+test('with the threshold lowered to 100k, a 150k conversation is held', async ($, on) => {
+  const { seen, clock } = engine(on, { ...BIG, tokens: 150_000 }, { idleMin: '100000' })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+})
+
 test('a small conversation is not held', async ($, on) => {
   const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
   await start($)
@@ -491,12 +524,32 @@ test('the limit notice enters a running turn once per window', async ($, on) => 
   await $.session.state({ status: 'busy' })
   await $.session.measure(limits(94))
   await $.session.measure(limits(95.5))
+  await step($, 'u1', 0, 'tools') // the response calls a tool: the turn goes on, the notice joins it
   await $.session.measure(limits(97))
+  await step($, 'u1', 1, 'tools')
   await clock.settle()
 
   const ours = seen.prompts.filter(p => p.text.includes('compact_session'))
   expect(ours.length).toBe(1)
   expect(ours[0]?.wait).toBe(false)
+})
+
+test('a crossing on a turn\'s last, text-only response starts no turn of its own; the next working turn is told', async ($, on) => {
+  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
+  await start($)
+  await $.turn.start({ text: 'question', turnId: 'q1' })
+  await $.session.state({ status: 'busy' })
+  await $.session.measure(limits(96))
+  await step($, 'q1', 0, 'text') // the answer: the turn ends here
+  await endTurn($, 'q1')
+  await clock.settle()
+  expect(seen.prompts.filter(p => p.text.includes('compact_session'))).toEqual([])
+
+  await $.turn.start({ text: 'work', turnId: 'q2' })
+  await $.session.measure(limits(96))
+  await step($, 'q2', 0, 'tools')
+  await clock.settle()
+  expect(seen.prompts.filter(p => p.text.includes('compact_session')).length).toBe(1)
 })
 
 test('a reload keeps the window warned: the notice is not repeated', async ($, on) => {
@@ -510,6 +563,7 @@ test('a reload keeps the window warned: the notice is not repeated', async ($, o
   await $.turn.start({ text: 'work', turnId: 'u3' })
   await $.session.state({ status: 'busy' })
   await $.session.measure(limits(96))
+  await step($, 'u3', 0, 'tools')
   await clock.settle()
   expect(seen.prompts.filter(p => p.text.includes('compact_session'))).toEqual([])
 })
@@ -533,6 +587,7 @@ test('no limit notice when only a background agent is busy, and it is not used u
 
   await $.turn.start({ text: 'work', turnId: 'u2' })
   await $.session.measure(limits(99))
+  await step($, 'u2', 0, 'tools')
   await clock.settle()
   expect(seen.prompts.filter(p => p.text.includes('compact_session')).length).toBe(1)
 })

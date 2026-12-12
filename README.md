@@ -53,8 +53,9 @@ When 95% of the five-hour usage window is used while Claude is working, the mod 
 3. write a handoff: what is done, what is left, how to continue;
 4. compact the session, keeping that handoff.
 
-This happens once per five-hour window (a reload of the mod does not repeat it) and never while
-the session is idle.
+This happens once per five-hour window (a reload of the mod does not repeat it), only while Claude
+is working through tool calls, so it joins that work: it never starts a turn of its own or wakes
+an idle session.
 
 ### You can see it happen
 
@@ -121,7 +122,7 @@ Set them when installing, or later in Claude Code's config menu (`/config` in a 
 | Option | Default | What it does |
 | --- | --- | --- |
 | Keep awake on | `ac` | `ac`: hold only on AC power. `always`: on battery too. |
-| Minimum context | `100000` | Hold only for conversations at least this big. Match `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`. |
+| Minimum context | `100000` | Hold only for conversations at least this big, and never below Claude Code's own threshold (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, 200000 unless lowered). |
 | Longest hold (minutes) | `70` | Never hold longer than this after a turn ends (1–180). |
 | Wrap up at (%) | `95` | Five-hour usage at which Claude is asked to wrap up. `0` turns it off. |
 | Language | `en` | `en` or `ru`, for the row above the prompt and the notice to Claude. |

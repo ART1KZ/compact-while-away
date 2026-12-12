@@ -25,7 +25,8 @@ Two related wishes from the same conversation:
 ## Goals
 
 1. **Keep awake for idle compaction.** After a turn ends, if the conversation is big enough
-   for idle compaction (context ≥ `minTokens`, default 100 000), on the 1h cache TTL and the
+   for idle compaction (context ≥ `minTokens`, default 100 000, and ≥ Claude Code's own
+   `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, 200 000 unless lowered), on the 1h cache TTL and the
    cache is warm, hold a Windows "system required" power request so the machine does not
    sleep (the screen still turns off). Release on: any compaction of the main conversation,
    the person writing a prompt, session end, or `holdMinutes` (default 70) after the hold
@@ -41,7 +42,8 @@ Two related wishes from the same conversation:
    when the mod's own limit notice asks), as the last action of a turn.
 3. **Usage-limit wrap-up.** When the `five_hour` window reaches `limitPercent` (default 95)
    while the main conversation is busy, inject one notice into the running turn
-   (`$.prompt.submit({ wait: false })`): finish the current step to a working state, start
+   (`$.prompt.submit({ wait: false })`), sent only once a step of that turn calls a tool, so it
+   joins the turn; a crossing on a text-only last response waits for the next working turn: finish the current step to a working state, start
    nothing big, write a handoff (done / left / how to continue) as the final message, then
    call `compact_session` with instructions to keep the handoff. Once per window: the time the
    warned window resets is kept in `$.state` (`warnedUntil`), so a reload of the module does not

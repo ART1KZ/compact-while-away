@@ -35,6 +35,16 @@ export function holdPlan(i: HoldInput): HoldPlan {
   return { hold: true, until }
 }
 
+/** Claude Code's own idle-compaction floor and default (CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS). */
+const IDLE_MIN_FLOOR = 100_000
+const IDLE_MIN_DEFAULT = 200_000
+
+/** The size Claude Code's idle compaction starts at: holding below it waits for nothing. */
+export function idleThreshold(env: string | undefined): number {
+  const n = env === undefined || env.trim() === '' ? NaN : Number(env)
+  return Number.isFinite(n) ? Math.max(IDLE_MIN_FLOOR, n) : IDLE_MIN_DEFAULT
+}
+
 export type RateLimit = { kind: string; percentUsed: number; resetsAt?: string }
 export type LimitCheck = { crossed: true; until: number; percent: number } | { crossed: false }
 
