@@ -231,6 +231,47 @@ test('in an SDK session, on a big conversation, a refused /compact stays shown',
   expect(await band($)).toContain('Could not compact')
 })
 
+test('in an SDK session, a /compact that compacts nothing shows a failure and does not block the hold', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { headless: true })
+  await start($)
+  await $.session.state({ status: 'busy' })
+  await $.tool.run({ tool: TOOL, tool_use_id: 't12' })
+  await $.session.state({ status: 'idle' })
+  await clock.advance(2_000) // /compact resolved, and no compaction happened (vetoed, or nothing to compact)
+  await clock.settle()
+  expect(seen.commands.length).toBe(1)
+  expect(await band($)).toContain('Could not compact')
+  expect(seen.spawns.length).toBe(1)
+})
+
+test('in an SDK session, a /compact vetoed by a hook shows the reason', async ($, on) => {
+  const { clock } = engine(on, BIG, { headless: true, compactSkip: 'blocked by a PreCompact hook' })
+  await start($)
+  await $.session.state({ status: 'busy' })
+  await $.tool.run({ tool: TOOL, tool_use_id: 't13' })
+  await $.session.state({ status: 'idle' })
+  await clock.advance(500)
+  await $.session.compact({ trigger: 'manual', messages: [SUMMARY] } as never) // /compact's compaction, vetoed
+  await clock.advance(2_000)
+  await clock.settle()
+  expect(await band($)).toContain('blocked by a PreCompact hook')
+})
+
+test('the tool is answered before the permission check, so the session never waits on a dialog', async ($, on) => {
+  const { clock } = engine(on, { tokens: 50_000, ttl: '1h' })
+  let asked = 0
+  // Stands for core's permission path beneath the mod: it would open a dialog.
+  on('tool.call', () => { asked += 1; return { deny: 'waiting for permission' } })
+  await start($)
+  await $.session.state({ status: 'busy' })
+  const answer = await $.tool.call({ tool: TOOL, tool_use_id: 't14', instructions: 'keep it' } as never)
+  expect(asked).toBe(0)
+  expect(JSON.stringify(answer)).toContain('queued')
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(await band($)).toContain('on request')
+})
+
 // --- keeping the laptop awake ---
 
 test('a big warm conversation is held awake on AC once idle, and only once', async ($, on) => {

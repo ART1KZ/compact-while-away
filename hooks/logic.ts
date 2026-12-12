@@ -93,6 +93,7 @@ export function copy(lang: Lang) {
         (kind === 'away' ? `Сессия сжата в ${at}, пока тебя не было` : kind === 'request' ? `Сессия сжата в ${at} по запросу` : `Сессия сжата в ${at}`) +
         sizes(before, after),
       failed: (reason: string) => `Не удалось сжать сессию: ${reason}`,
+      notCompacted: '/compact отработал, но сессию не сжал',
       toolQueued: 'Сжатие поставлено в очередь: оно начнётся сразу после конца этого хода. Закончи ход обычным финальным сообщением.',
       toolDuplicate: 'Сжатие уже стоит в очереди; новые указания заменили прежние.',
       limitNotice: (percent: number) =>
@@ -110,6 +111,7 @@ export function copy(lang: Lang) {
       (kind === 'away' ? `Session compacted at ${at} while you were away` : kind === 'request' ? `Session compacted at ${at} on request` : `Session compacted at ${at}`) +
       sizes(before, after),
     failed: (reason: string) => `Could not compact the session: ${reason}`,
+    notCompacted: '/compact ran but did not compact the session',
     toolQueued: 'Compaction queued: it starts right after this turn ends. Finish the turn with your usual final message.',
     toolDuplicate: 'Compaction was already queued; these instructions replace the earlier ones.',
     limitNotice: (percent: number) =>

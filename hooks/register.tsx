@@ -51,6 +51,8 @@ type Ctx = {
   isWindows: boolean | null
   /** A requested compaction handed to /compact: the `manual` compaction it runs is the mod's. */
   requestPending: boolean
+  /** What became of the compaction /compact raised for the mod: null while none was seen. */
+  requestOutcome: { skip?: string } | null
 }
 
 async function setNotice($: EngineInterface, value: Notice | null) {
@@ -183,28 +185,44 @@ async function runQueued($: EngineInterface, c: Ctx) {
   } catch (err) {
     // The desktop app runs Claude Code as an SDK session, where a plugin cannot compact directly
     // yet ("not available in a headless (-p / SDK) session"): run /compact there instead.
-    if (await compactViaCommand($, c, q.instructions)) return
+    const failure = await compactViaCommand($, c, q.instructions)
+    if (failure === null) return
     c.compactedSinceTurn = wasCompacted
-    await setNotice($, { kind: 'error', text: c.t.failed(err instanceof Error ? err.message : String(err)) })
+    await setNotice($, { kind: 'error', text: c.t.failed(failure) })
   }
 }
 
 /**
  * Runs /compact, as the person would; its `manual` compaction is marked as the mod's, and the
- * session.compact hook shows it. Resolves false when the command could not run.
+ * session.compact hook shows it. Resolves null once that compaction is done, else why it was not:
+ * the command refused, the compaction vetoed, or none raised at all.
  */
-async function compactViaCommand($: EngineInterface, c: Ctx, instructions?: string): Promise<boolean> {
+async function compactViaCommand($: EngineInterface, c: Ctx, instructions?: string): Promise<string | null> {
   c.requestPending = true
+  c.requestOutcome = null
   try {
-    await $.command.run({ command: 'compact', args: instructions ?? '' })
-    return true
+    const ran = await $.command.run({ command: 'compact', args: instructions ?? '' })
+    const outcome = c.requestOutcome as { skip?: string } | null
+    if (outcome && outcome.skip === undefined) return null
+    return outcome?.skip ?? ran?.text?.trim() ?? c.t.notCompacted
   } catch (err) {
     $.ui.log(`/compact failed: ${String(err)}`, { to: 'debug' })
-    return false
+    return err instanceof Error ? err.message : String(err)
   } finally {
     // The compaction, if any, has run by now: a later /compact is the person's.
     c.requestPending = false
   }
+}
+
+/** The compact_session call: queue the compaction for the turn's end. */
+function queueFromTool(c: Ctx, e: { agentId?: string }) {
+  if (e.agentId) return { deny: 'Only the main conversation can compact the session.' }
+  const raw = (e as { instructions?: unknown }).instructions
+  const instructions = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+  const text = c.queued !== null ? c.t.toolDuplicate : c.t.toolQueued
+  c.queued = { instructions }
+  // A plugin tool's result is text (or content blocks): an object fails the engine's output check.
+  return { result: text }
 }
 
 async function onIdle($: EngineInterface, c: Ctx) {
@@ -278,6 +296,7 @@ export const register: Register = (on, options) => {
     idleChain: Promise.resolve(),
     isWindows: null,
     requestPending: false,
+    requestOutcome: null,
   }
 
   on('session.start', async ($, e, next) => {
@@ -294,15 +313,13 @@ export const register: Register = (on, options) => {
     return started
   })
 
-  on('tool.run', { tool: 'mcp__compact-while-away__compact_session' }, async ($, e) => {
-    if (e.agentId) return { deny: 'Only the main conversation can compact the session.' }
-    const raw = (e as { instructions?: unknown }).instructions
-    const instructions = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
-    const text = c.queued !== null ? c.t.toolDuplicate : c.t.toolQueued
-    c.queued = { instructions }
-    // A plugin tool's result is text (or content blocks): an object fails the engine's output check.
-    return { result: text }
-  }).catch(() => ({ deny: 'compact-while-away could not queue the compaction.' }))
+  // Answered at tool.call, ahead of the permission check: queuing a compaction asks nobody, so an
+  // agent wrapping up at the usage limit while the person is away is not left waiting on a dialog.
+  // tool.run answers the same where a call reaches it another way.
+  on('tool.call', { tool: 'mcp__compact-while-away__compact_session' }, async ($, e) => queueFromTool(c, e))
+    .catch(() => ({ deny: 'compact-while-away could not queue the compaction.' }))
+  on('tool.run', { tool: 'mcp__compact-while-away__compact_session' }, async ($, e) => queueFromTool(c, e))
+    .catch(() => ({ deny: 'compact-while-away could not queue the compaction.' }))
 
   on('session.state', async ($, e, next) => {
     const result = await next(e)
@@ -354,7 +371,9 @@ export const register: Register = (on, options) => {
   on('session.compact', { trigger: ['auto', 'manual'] }, async ($, e, next) => {
     const wasAway = !c.personSinceIdle && !c.inMainTurn
     const result = await next(e)
-    if (e.agentId || result.skip !== undefined) return result
+    if (e.agentId) return result
+    if (e.trigger === 'manual' && c.requestPending) c.requestOutcome = result.skip !== undefined ? { skip: result.skip } : {}
+    if (result.skip !== undefined) return result
     const kind: CompactKind =
       e.trigger === 'manual' && c.requestPending ? 'request' : e.trigger === 'auto' && wasAway ? 'away' : 'other'
     await afterCompaction($, c, kind, result.tokensBefore, result.tokensAfter)
