@@ -65,6 +65,9 @@ async function clearHoldNotice($: EngineInterface) {
 /** Writes a hold row only while that hold is still the current one; a row written after release is taken back. */
 async function setHoldNotice($: EngineInterface, c: Ctx, mine: Hold, text: string) {
   if (c.hold !== mine) return
+  // A compaction's row (done or failed) matters more and stays until the person writes.
+  const current = await read($, notice)
+  if (current && current.kind !== 'hold') return
   await setNotice($, { kind: 'hold', text })
   if (c.hold !== mine) await clearHoldNotice($)
 }
@@ -110,7 +113,8 @@ async function watchHelper($: EngineInterface, c: Ctx, child: Child, mine: Hold)
 }
 
 async function arm($: EngineInterface, c: Ctx) {
-  if (c.hold || c.compactedSinceTurn || c.status !== 'idle') return
+  // A running main turn (even one that began before the idle state arrived) holds nothing: its end re-plans.
+  if (c.hold || c.inMainTurn || c.compactedSinceTurn || c.status !== 'idle') return
   const gen = c.gen
   try {
     if (!(await isWindows($, c))) return
@@ -129,7 +133,7 @@ async function arm($: EngineInterface, c: Ctx) {
       holdMinutes: c.holdMinutes,
     })
     // Anything that happened during the awaits above (a compaction, a release, the person) wins.
-    if (!plan.hold || gen !== c.gen || c.hold || c.compactedSinceTurn || c.status !== 'idle') return
+    if (!plan.hold || gen !== c.gen || c.hold || c.inMainTurn || c.compactedSinceTurn || c.status !== 'idle') return
 
     const until = plan.until
     const parentPid = env.CLAUDE_PID && /^\d+$/.test(env.CLAUDE_PID) ? env.CLAUDE_PID : '0'
@@ -321,6 +325,8 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     if (!e.agentId) {
       c.inMainTurn = true
+      // A plan being made right now is for the size before this turn.
+      c.gen += 1
       if (c.hold) c.hold.turnSince = true
     }
     return next(e)

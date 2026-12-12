@@ -210,6 +210,27 @@ test('when /compact cannot run, the failure is shown', async ($, on) => {
   expect(await band($)).toContain('Could not compact')
 })
 
+test('on a big conversation, a failed requested compaction stays shown while the laptop is held', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { compactSkip: 'nothing to compact' })
+  await start($)
+  await $.session.state({ status: 'busy' })
+  await $.tool.run({ tool: TOOL, tool_use_id: 't10' })
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+  expect(await band($)).toContain('Could not compact')
+})
+
+test('in an SDK session, on a big conversation, a refused /compact stays shown', async ($, on) => {
+  const { clock } = engine(on, BIG, { headless: true, commandFails: true })
+  await start($)
+  await $.session.state({ status: 'busy' })
+  await $.tool.run({ tool: TOOL, tool_use_id: 't11' })
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(await band($)).toContain('Could not compact')
+})
+
 // --- keeping the laptop awake ---
 
 test('a big warm conversation is held awake on AC once idle, and only once', async ($, on) => {
@@ -248,6 +269,22 @@ test('a turn the person did not start, while held, moves the hold to the new cac
   await clock.advance(16_000) // the old helper's next heartbeat finds its hold gone
   expect(seen.killed).toBe(1)
   expect(seen.spawns[1]).toContain('64') // until NOW+93 min, from NOW+30: -MaxMinutes 64
+})
+
+test('a turn that starts at the idle edge, before busy arrives, gets no hold until it ends', async ($, on) => {
+  const usage: Usage = { ...BIG }
+  const { seen, clock } = engine(on, usage)
+  await start($)
+  await $.turn.start({ text: 'task notification', turnId: 'n1' })
+  await $.session.state({ status: 'idle' }) // the idle edge, delivered after the turn began
+  await clock.settle()
+  expect(seen.spawns.length).toBe(0)
+
+  usage.expiresAt = NOW + 88 * MIN // the turn renewed the cache
+  await endTurn($, 'n1')
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+  expect(seen.spawns[0]).toContain('71') // capped by holdMinutes at NOW+70 (the old plan was 62)
 })
 
 test('a small conversation is not held', async ($, on) => {
@@ -369,6 +406,7 @@ test('a conversation that grew back after a mid-turn auto-compaction is held onc
   await $.session.state({ status: 'idle' })
   await clock.settle()
   expect(seen.spawns.length).toBe(1)
+  expect(await band($)).toContain('Session compacted at')
 })
 
 test('a compaction at the very end of a turn, with no response after it, is not held on the old size', async ($, on) => {
