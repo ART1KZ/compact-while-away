@@ -47,23 +47,45 @@ test('does not hold when the expiry has already passed', () => {
 
 const fiveHour = (percentUsed: number, resetsAt = '2026-12-12T18:00:00Z') => ({ kind: 'five_hour', percentUsed, resetsAt })
 
+const RESET = Date.parse('2026-12-12T18:00:00Z')
+const T = RESET - 60 * MIN
+
 test('limit: below the threshold is not crossed', () => {
-  expect(limitCrossed([fiveHour(94.9)], 95, null)).toEqual({ crossed: false })
+  expect(limitCrossed([fiveHour(94.9)], 95, null, T)).toEqual({ crossed: false })
 })
 
-test('limit: at the threshold is crossed once per window', () => {
-  const first = limitCrossed([fiveHour(95)], 95, null)
-  expect(first).toEqual({ crossed: true, key: '2026-12-12T18:00:00Z', percent: 95 })
-  expect(limitCrossed([fiveHour(97)], 95, '2026-12-12T18:00:00Z')).toEqual({ crossed: false })
-  expect(limitCrossed([fiveHour(96, '2026-12-12T23:00:00Z')], 95, '2026-12-12T18:00:00Z').crossed).toBe(true)
+test('limit: at the threshold is crossed once per window, until the window resets', () => {
+  const first = limitCrossed([fiveHour(95)], 95, null, T)
+  expect(first).toEqual({ crossed: true, until: RESET, percent: 95 })
+  expect(limitCrossed([fiveHour(97)], 95, RESET, T + 10 * MIN)).toEqual({ crossed: false })
+  expect(limitCrossed([fiveHour(96, '2026-12-12T23:00:00Z')], 95, RESET, RESET + MIN).crossed).toBe(true)
+})
+
+test('limit: a reset time reported a little differently is still the same window', () => {
+  expect(limitCrossed([fiveHour(96, '2026-12-12T18:00:01.000Z')], 95, RESET, T + 5 * MIN)).toEqual({ crossed: false })
+})
+
+test('limit: a reading of the warned window that arrives after its reset is not a new window', () => {
+  expect(limitCrossed([fiveHour(97)], 95, RESET, RESET + MIN)).toEqual({ crossed: false })
+})
+
+test('limit: the next window is warned about even before five hours from the last notice', () => {
+  const next = limitCrossed([fiveHour(95, '2026-12-12T23:00:00Z')], 95, RESET, RESET + 60 * MIN)
+  expect(next).toEqual({ crossed: true, until: Date.parse('2026-12-12T23:00:00Z'), percent: 95 })
+})
+
+test('limit: without a reset time the window counts as five hours from the notice', () => {
+  const first = limitCrossed([{ kind: 'five_hour', percentUsed: 96 }], 95, null, T)
+  expect(first).toEqual({ crossed: true, until: T + 300 * MIN, percent: 96 })
+  expect(limitCrossed([{ kind: 'five_hour', percentUsed: 98 }], 95, T + 300 * MIN, T + 30 * MIN)).toEqual({ crossed: false })
 })
 
 test('limit: only the five-hour window counts', () => {
-  expect(limitCrossed([{ kind: 'seven_day', percentUsed: 99 }], 95, null)).toEqual({ crossed: false })
+  expect(limitCrossed([{ kind: 'seven_day', percentUsed: 99 }], 95, null, T)).toEqual({ crossed: false })
 })
 
 test('limit: threshold 0 turns it off', () => {
-  expect(limitCrossed([fiveHour(100)], 0, null)).toEqual({ crossed: false })
+  expect(limitCrossed([fiveHour(100)], 0, null, T)).toEqual({ crossed: false })
 })
 
 test('formats token counts', () => {
@@ -77,6 +99,7 @@ test('copy exists in both languages', () => {
     const c = copy(lang)
     expect(c.compacted('away', '14:32', 312_000, 41_000)).toContain('312k')
     expect(c.compacted('request', '14:32')).toContain('14:32')
+    expect(c.compacted('other', '14:32', 312_000, 41_000)).toContain('14:32 · 312k → 41k')
     expect(c.limitNotice(95)).toContain('compact_session')
     expect(c.holding('15:40')).toContain('15:40')
   }

@@ -53,16 +53,19 @@ When 95% of the five-hour usage window is used while Claude is working, the mod 
 3. write a handoff: what is done, what is left, how to continue;
 4. compact the session, keeping that handoff.
 
-This happens once per window and never while the session is idle.
+This happens once per five-hour window (a reload of the mod does not repeat it) and never while
+the session is idle.
 
 ### You can see it happen
 
-A row above the prompt box shows what the mod is doing and stays until you write again:
+A row above the prompt box shows what the mod is doing and every compaction of the conversation:
+your `/compact`, the automatic one, or the mod's own. It stays until you write again:
 
 ```text
 Waiting for idle compaction until 15:41 · the laptop won't sleep, the screen still turns off
 Session compacted at 15:39 while you were away · 312k → 41k
 Session compacted at 18:02 on request · 245k → 38k
+Session compacted at 19:10 · 410k → 45k
 ```
 
 ## Install
@@ -199,7 +202,8 @@ Claude Code сам сжимает длинную сессию примерно �
    просит работающего агента довести шаг до рабочего состояния, написать итог (что сделано, что
    осталось, как продолжить) и сжать сессию.
 
-Над полем ввода видно, держится ли ноутбук и когда сессия была сжата. Чтобы строки были
+Над полем ввода видно, держится ли ноутбук и когда сессия была сжата: твоим `/compact`,
+автоматически или самим модом. Строка остаётся, пока ты не напишешь снова. Чтобы строки были
 по-русски, выбери язык `ru` в настройках плагина.
 
 Установка, в терминальной сессии Claude Code:

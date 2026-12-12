@@ -3,6 +3,10 @@ export type Notice = { kind: 'hold' | 'done' | 'error'; text: string }
 
 declare module 'claude-code' {
   interface PluginState {
-    'compact-while-away': { notice: Notice | null }
+    'compact-while-away': {
+      notice: Notice | null
+      /** When the five-hour window already warned about resets, in ms since the epoch. */
+      warnedUntil: number | null
+    }
   }
 }

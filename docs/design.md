@@ -41,14 +41,15 @@ Two related wishes from the same conversation:
    while the main conversation is busy, inject one notice into the running turn
    (`$.prompt.submit({ wait: false })`): finish the current step to a working state, start
    nothing big, write a handoff (done / left / how to continue) as the final message, then
-   call `compact_session` with instructions to keep the handoff. Once per window (keyed by
-   `resetsAt`). Nothing happens while idle.
+   call `compact_session` with instructions to keep the handoff. Once per window: the time the
+   warned window resets is kept in `$.state` (`warnedUntil`), so a reload of the module does not
+   warn again, and times are compared, not the `resetsAt` string. Nothing happens while idle.
 4. **Visible result.** A row above the prompt (`AbovePrompt` band):
    - while holding: `Waiting for idle compaction until HH:MM · the laptop won't sleep`;
-   - after a compaction the mod caused or waited for:
+   - after any compaction of the main conversation:
      `Session compacted at HH:MM while you were away · 312k → 41k tokens` (or
-     `…compacted on request…`). It stays until the user's next prompt.
-   Manual `/compact` and threshold auto-compaction mid-turn get no row.
+     `…compacted on request…`, or a plain `Session compacted at HH:MM · …` for `/compact` and
+     threshold auto-compaction). It stays until the user's next prompt.
    Text in English or Russian (`language` option).
 5. Raise nothing else: the threshold itself is set by the user in settings
    (`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS=100000`, the documented floor).
@@ -85,6 +86,7 @@ Two related wishes from the same conversation:
   Killing the spawn stream (`return()`) releases it; the module unloading kills it too.
 - Decisions live in pure functions (`hooks/logic.ts`) with unit tests; `hooks/register.ts`
   wires events, timers and UI.
-- `$.state` atom `notice` (the band row), declared in `types/index.d.ts`.
+- `$.state` atoms `notice` (the band row) and `warnedUntil` (the limit window already warned
+  about), declared in `types/index.d.ts`.
 - Options (`userConfig`): `power` (ac|always), `minTokens` (100000), `holdMinutes` (70),
   `limitPercent` (95, 0 = off), `language` (en|ru).

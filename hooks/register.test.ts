@@ -296,21 +296,25 @@ test('idle compaction while away shows the away notice and ends the hold', async
   expect(seen.spawns.length).toBe(1)
 })
 
-test('auto-compaction during the person\'s turn gets no notice', async ($, on) => {
+test('auto-compaction during the person\'s turn shows a plain compaction notice', async ($, on) => {
   const { clock } = engine(on, { tokens: 50_000, ttl: '1h' })
   await start($)
   await person($)
   await $.session.state({ status: 'busy' })
   await $.session.compact({ trigger: 'auto', messages: [SUMMARY] })
   await clock.settle()
-  expect(await band($)).toBeUndefined()
+  const row = await band($)
+  expect(row).toContain('Session compacted at')
+  expect(row).not.toContain('while you were away')
 })
 
-test('a manual /compact gets no notice', async ($, on) => {
+test('a manual /compact shows a plain compaction notice', async ($, on) => {
   engine(on, { tokens: 50_000, ttl: '1h' })
   await start($)
   await $.session.compact({ trigger: 'manual', messages: [SUMMARY] })
-  expect(await band($)).toBeUndefined()
+  const row = await band($)
+  expect(row).toContain('Session compacted at')
+  expect(row).not.toContain('on request')
 })
 
 test('a turn ending after the idle edge still arms the hold', async ($, on) => {
@@ -345,6 +349,21 @@ test('the limit notice enters a running turn once per window', async ($, on) => 
   const ours = seen.prompts.filter(p => p.text.includes('compact_session'))
   expect(ours.length).toBe(1)
   expect(ours[0]?.wait).toBe(false)
+})
+
+test('a reload keeps the window warned: the notice is not repeated', async ($, on) => {
+  const { seen, clock } = engine(on, { tokens: 50_000, ttl: '1h' })
+  // What the code before the reload stored: this window was already warned about.
+  on('state.get', (_, e, next) =>
+    (e as { key?: string }).key === 'warnedUntil'
+      ? ({ value: { value: Date.parse('2026-12-12T18:00:00Z'), version: 1 } } as never)
+      : next(e))
+  await start($)
+  await $.turn.start({ text: 'work', turnId: 'u3' })
+  await $.session.state({ status: 'busy' })
+  await $.session.measure(limits(96))
+  await clock.settle()
+  expect(seen.prompts.filter(p => p.text.includes('compact_session'))).toEqual([])
 })
 
 test('no limit notice while idle', async ($, on) => {

@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Notice } from '../types'
-import { copy, fmtTime, holdPlan, limitCrossed, type CompactKind, type Lang } from './logic'
+import { copy, fmtTime, holdPlan, limitCrossed, type CompactKind, type Lang, type RateLimit } from './logic'
 
 const PLUGIN = 'compact-while-away'
 const TOOL_NAME = 'compact_session'
@@ -11,6 +11,8 @@ const MIN = 60_000
 const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge', 'sdk']
 
 const notice = atom({ plugin: 'compact-while-away', key: 'notice' } as const, null as Notice | null)
+/** When the five-hour window already warned about resets (ms): kept in $.state, so a reload does not warn again. */
+const warnedUntil = atom({ plugin: 'compact-while-away', key: 'warnedUntil' } as const, null as number | null)
 
 const TOOL_DESCRIPTION =
   'Compact (summarize) this conversation right after the current turn ends. It only queues the compaction: ' +
@@ -45,7 +47,6 @@ type Ctx = {
   gen: number
   /** Idle handling runs one at a time, in order. */
   idleChain: Promise<void>
-  warnedKey: string | null
   isWindows: boolean | null
   /** A requested compaction handed to /compact: the `manual` compaction it runs is the mod's. */
   requestPending: boolean
@@ -150,13 +151,12 @@ async function arm($: EngineInterface, c: Ctx) {
 }
 
 /** Any compaction of the main conversation: the size read before it is stale, a hold has nothing left to wait for. */
-async function afterCompaction($: EngineInterface, c: Ctx, kind: CompactKind | null, before?: number, after?: number) {
+async function afterCompaction($: EngineInterface, c: Ctx, kind: CompactKind, before?: number, after?: number) {
   c.compactedSinceTurn = true
   await release($, c)
-  if (kind) {
-    const at = fmtTime(await $.clock.now())
-    await setNotice($, { kind: 'done', text: c.t.compacted(kind, at, before, after) })
-  }
+  // Every compaction of the main conversation gets a row, so the person can always tell it happened.
+  const at = fmtTime(await $.clock.now())
+  await setNotice($, { kind: 'done', text: c.t.compacted(kind, at, before, after) })
 }
 
 async function runQueued($: EngineInterface, c: Ctx) {
@@ -220,6 +220,18 @@ async function warnLimit($: EngineInterface, c: Ctx, percent: number) {
   }
 }
 
+/** Decides and records inside one `update`, so two module instances across a reload cannot both warn. */
+async function checkLimit($: EngineInterface, c: Ctx, limits: readonly RateLimit[]) {
+  const now = await $.clock.now()
+  let percent: number | null = null
+  await update($, warnedUntil, prev => {
+    const check = limitCrossed(limits, c.limitPercent, prev, now)
+    percent = check.crossed ? check.percent : null
+    return check.crossed ? check.until : prev
+  })
+  if (percent !== null) void warnLimit($, c, percent)
+}
+
 async function onPersonPrompt($: EngineInterface, c: Ctx) {
   c.personSinceIdle = true
   c.compactedSinceTurn = false
@@ -259,7 +271,6 @@ export const register: Register = (on, options) => {
     hold: null,
     gen: 0,
     idleChain: Promise.resolve(),
-    warnedKey: null,
     isWindows: null,
     requestPending: false,
   }
@@ -325,8 +336,8 @@ export const register: Register = (on, options) => {
     const wasAway = !c.personSinceIdle && !c.inMainTurn
     const result = await next(e)
     if (e.agentId || result.skip !== undefined) return result
-    const kind: CompactKind | null =
-      e.trigger === 'manual' && c.requestPending ? 'request' : e.trigger === 'auto' && wasAway ? 'away' : null
+    const kind: CompactKind =
+      e.trigger === 'manual' && c.requestPending ? 'request' : e.trigger === 'auto' && wasAway ? 'away' : 'other'
     await afterCompaction($, c, kind, result.tokensBefore, result.tokensAfter)
     return result
   }).catch(($, e, next) => next(e))
@@ -334,13 +345,7 @@ export const register: Register = (on, options) => {
   on('session.measure', async ($, e, next) => {
     const result = await next(e)
     // Only a running main turn is told: the notice must join it, never start a turn of its own.
-    if (c.inMainTurn && e.rateLimits?.length) {
-      const check = limitCrossed(e.rateLimits, c.limitPercent, c.warnedKey)
-      if (check.crossed) {
-        c.warnedKey = check.key
-        void warnLimit($, c, check.percent)
-      }
-    }
+    if (c.inMainTurn && e.rateLimits?.length) await checkLimit($, c, e.rateLimits).catch(() => {})
     return result
   })
 
