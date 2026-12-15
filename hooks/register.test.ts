@@ -1,6 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
+import { fmtTime } from './logic'
+
 const TOOL = 'mcp__compact-while-away__compact_session'
 const NOW = Date.UTC(2026, 11, 12, 12, 0)
 const MIN = 60_000
@@ -15,7 +17,15 @@ type Usage = { tokens?: number; ttl?: '5m' | '1h'; isWarm?: boolean; expiresAt?:
 function engine(
   on: On,
   usage: Usage,
-  opts: { compactSkip?: string; compactDelayMs?: number; headless?: boolean; commandFails?: boolean; idleMin?: string | null } = {},
+  opts: {
+    compactSkip?: string
+    compactDelayMs?: number
+    headless?: boolean
+    commandFails?: boolean
+    idleMin?: string | null
+    /** Compactions report the summarizer's request: a fresh one, not a summary computed ahead of time. */
+    compactUsage?: boolean
+  } = {},
 ) {
   const seen = {
     compactions: [] as (string | undefined)[],
@@ -57,7 +67,12 @@ function engine(
     seen.compactions.push(e.instructions)
     if (opts.compactDelayMs) await clock.sleep(opts.compactDelayMs)
     if (opts.compactSkip) return { skip: opts.compactSkip }
-    return { messages: [SUMMARY], tokensBefore: 312_000, tokensAfter: 41_000 }
+    return {
+      messages: [SUMMARY],
+      tokensBefore: 312_000,
+      tokensAfter: 41_000,
+      ...(opts.compactUsage ? { usage: { input_tokens: 2, output_tokens: 3_000, cache_read_input_tokens: 312_000, cache_creation_input_tokens: 0 } } : {}),
+    } as never
   })
   // The helper prints a heartbeat every 15 s, as hold-awake.ps1 does; leaving the loop kills it.
   on('process.spawn', async function* (_, e) {
@@ -507,6 +522,169 @@ test('a compaction at the very end of a turn, with no response after it, is not 
   await $.session.state({ status: 'idle' })
   await clock.settle()
   expect(seen.spawns.length).toBe(0)
+})
+
+// --- a summary computed ahead of time (idle compaction's precompute) ---
+
+/** Claude Code computes the idle summary ahead of time, while the cache is warm; it goes in at the next prompt. */
+async function precompute($: Engine, agentId?: string) {
+  return $.session.compact({ trigger: 'precompute', messages: [SUMMARY], ...(agentId ? { agentId } : {}) } as never)
+}
+
+test('a summary computed ahead of time ends the hold and says it is ready', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+
+  await clock.advance(55 * MIN)
+  await $.session.state({ status: 'busy' }) // the precompute itself
+  await precompute($)
+  await clock.advance(16_000)
+  expect(seen.killed).toBe(1)
+  const row = await band($)
+  expect(row).toContain('Summary ready at')
+  expect(row).toContain(fmtTime(NOW + 55 * MIN))
+
+  // The idle edge after the precompute holds nothing: there is nothing left to wait for.
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+  expect(await band($)).toContain('Summary ready at')
+})
+
+test('the ready summary going in at the person\'s prompt is shown as compacted while away, at its time', async ($, on) => {
+  const { clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await clock.advance(55 * MIN)
+  await precompute($)
+  await clock.settle()
+
+  await clock.advance(40 * MIN)
+  await person($)
+  expect(await band($)).toBeUndefined()
+  await $.turn.start({ text: 'next task', turnId: 'r1' })
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] }) // core reuses it: no usage
+  const row = await band($)
+  expect(row).toContain('while you were away')
+  expect(row).toContain(fmtTime(NOW + 55 * MIN))
+})
+
+test('a vetoed precompute keeps the hold', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { compactSkip: 'off' })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($)
+  await clock.advance(16_000)
+  expect(seen.killed).toBe(0)
+  expect(await band($)).toContain('Waiting for idle compaction')
+})
+
+test('a subagent\'s precompute keeps the hold', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($, 'agent-1')
+  await clock.advance(16_000)
+  expect(seen.killed).toBe(0)
+  expect(await band($)).toContain('Waiting for idle compaction')
+})
+
+test('a precompute during a main turn shows nothing', async ($, on) => {
+  const { clock } = engine(on, { tokens: 50_000, ttl: '1h' })
+  await start($)
+  await person($)
+  await $.turn.start({ text: 'task', turnId: 'p1' })
+  await precompute($)
+  await clock.settle()
+  expect(await band($)).toBeUndefined()
+})
+
+test('a precompute that began in a main turn and ends after it is not taken for the idle summary', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { compactDelayMs: 30_000 })
+  await start($)
+  await person($)
+  await $.turn.start({ text: 'task', turnId: 'p2' })
+  const running = precompute($) // a background precompute, started mid-turn
+  await endTurn($, 'p2')
+  await $.session.state({ status: 'idle' })
+  await clock.advance(31_000)
+  await running
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+  expect(seen.killed).toBe(0)
+  expect(await band($)).toContain('Waiting for idle compaction')
+})
+
+test('a precompute where the mod held nothing shows nothing', async ($, on) => {
+  const { clock } = engine(on, { tokens: 50_000, ttl: '1h' })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($)
+  await clock.settle()
+  expect(await band($)).toBeUndefined()
+})
+
+test('a fresh compaction at the person\'s prompt is not given the ready time', async ($, on) => {
+  const { clock } = engine(on, BIG, { compactUsage: true })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await clock.advance(55 * MIN)
+  await precompute($)
+  await clock.settle()
+  await clock.advance(40 * MIN)
+  await person($)
+  await $.turn.start({ text: 'next task', turnId: 'r2' })
+  await $.session.compact({ trigger: 'auto', messages: [SUMMARY] }) // core computed a new one: it has usage
+  const row = await band($)
+  expect(row).toContain('Session compacted at')
+  expect(row).not.toContain('while you were away')
+})
+
+test('a reload drops a ready row left from before, so the new hold shows', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  // What the code before the reload stored: read until this module writes the row.
+  let stored = true
+  on('state.set', (_, e, next) => {
+    if ((e as { key?: string }).key === 'notice') stored = false
+    return next(e)
+  })
+  on('state.get', (_, e, next) =>
+    (e as { key?: string }).key === 'notice' && stored
+      ? ({ value: { value: { kind: 'ready', text: 'Summary ready at 11:55' }, version: 1 } } as never)
+      : next(e))
+  on('session.info', () => ({ value: { state: { status: 'idle' } } }) as never)
+  await start($)
+  await clock.settle()
+  expect(seen.spawns.length).toBe(1)
+  expect(await band($)).toContain('Waiting for idle compaction')
+})
+
+test('a turn after the ready summary drops the row, and the next idle edge may hold again', async ($, on) => {
+  const usage: Usage = { ...BIG }
+  const { seen, clock } = engine(on, usage)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($)
+  await clock.settle()
+  expect(await band($)).toContain('Summary ready at')
+
+  // A background task finishes and Claude answers it: the summary no longer covers the conversation.
+  await $.turn.start({ text: 'background shell finished', turnId: 'b2' })
+  usage.expiresAt = NOW + 90 * MIN
+  await endTurn($, 'b2')
+  expect(await band($)).not.toContain('Summary ready at')
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(seen.spawns.length).toBe(2)
 })
 
 // --- usage limit ---

@@ -1,5 +1,5 @@
-/** The row above the prompt: a hold in progress, a compaction that happened, or a failure. */
-export type Notice = { kind: 'hold' | 'done' | 'error'; text: string }
+/** The row above the prompt: a hold in progress, a summary ready ahead of time, a compaction that happened, or a failure. */
+export type Notice = { kind: 'hold' | 'ready' | 'done' | 'error'; text: string }
 
 declare module 'claude-code' {
   interface PluginState {

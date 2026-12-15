@@ -1,6 +1,6 @@
 {
   "name": "compact-while-away",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Keeps a Windows laptop awake until Claude Code's idle compaction runs, lets the agent compact its session after a turn when you ask, and tells a working agent to wrap up near the five-hour limit.",
   "license": "MIT",
   "keywords": [

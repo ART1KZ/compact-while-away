@@ -50,6 +50,13 @@ Two related wishes from the same conversation:
    warn again, and times are compared, not the `resetsAt` string. Nothing happens while idle.
 4. **Visible result.** A row above the prompt (`AbovePrompt` band):
    - while holding: `Waiting for idle compaction until HH:MM · the laptop won't sleep`;
+   - once Claude Code has computed the idle summary ahead of time (`session.compact` with
+     `trigger: 'precompute'`, main conversation, begun and finished outside a main turn and the
+     person's prompt, while a hold runs): the hold ends and
+     `Summary ready at HH:MM, on a warm cache · it goes in when you write`. No new hold until a
+     main turn ends (that turn leaves the summary stale, so the row goes too). When the summary
+     goes in at the next prompt (an `auto` compaction core answers without a request, so no
+     `usage`), its row reads `…compacted at <ready time> while you were away`;
    - after any compaction of the main conversation:
      `Session compacted at HH:MM while you were away · 312k → 41k tokens` (or
      `…compacted on request…`, or a plain `Session compacted at HH:MM · …` for `/compact` and

@@ -59,6 +59,11 @@ type Ctx = {
   ownCompacting: boolean
   /** What became of the compaction /compact raised for the mod: null while none was seen. */
   requestOutcome: { skip?: string } | null
+  /**
+   * When Claude Code finished the idle summary ahead of time (ms), while the main conversation waits:
+   * it goes in at the next prompt. No hold until then; null once a main turn ends or a compaction ran.
+   */
+  readyAt: number | null
 }
 
 async function setNotice($: EngineInterface, value: Notice | null) {
@@ -122,7 +127,7 @@ async function watchHelper($: EngineInterface, c: Ctx, child: Child, mine: Hold)
 
 async function arm($: EngineInterface, c: Ctx) {
   // A running main turn (even one that began before the idle state arrived) holds nothing: its end re-plans.
-  if (c.hold || c.inMainTurn || c.compactedSinceTurn || c.status !== 'idle') return
+  if (c.hold || c.inMainTurn || c.compactedSinceTurn || c.readyAt !== null || c.status !== 'idle') return
   const gen = c.gen
   try {
     if (!(await isWindows($, c))) return
@@ -143,7 +148,7 @@ async function arm($: EngineInterface, c: Ctx) {
       holdMinutes: c.holdMinutes,
     })
     // Anything that happened during the awaits above (a compaction, a release, the person) wins.
-    if (!plan.hold || gen !== c.gen || c.hold || c.inMainTurn || c.compactedSinceTurn || c.status !== 'idle') return
+    if (!plan.hold || gen !== c.gen || c.hold || c.inMainTurn || c.compactedSinceTurn || c.readyAt !== null || c.status !== 'idle') return
 
     const until = plan.until
     const parentPid = env.CLAUDE_PID && /^\d+$/.test(env.CLAUDE_PID) ? env.CLAUDE_PID : '0'
@@ -166,12 +171,26 @@ async function arm($: EngineInterface, c: Ctx) {
 }
 
 /** Any compaction of the main conversation: the size read before it is stale, a hold has nothing left to wait for. */
-async function afterCompaction($: EngineInterface, c: Ctx, kind: CompactKind, before?: number, after?: number) {
+async function afterCompaction($: EngineInterface, c: Ctx, kind: CompactKind, before?: number, after?: number, atMs?: number) {
   c.compactedSinceTurn = true
+  c.readyAt = null
   await release($, c)
   // Every compaction of the main conversation gets a row, so the person can always tell it happened.
-  const at = fmtTime(await $.clock.now())
+  const at = fmtTime(atMs ?? (await $.clock.now()))
   await setNotice($, { kind: 'done', text: c.t.compacted(kind, at, before, after) })
+}
+
+/**
+ * Claude Code finished the idle summary ahead of time, on the warm cache: it goes in at the next
+ * prompt, so the hold has nothing left to wait for. Say so, since the transcript shows nothing until then.
+ */
+async function onSummaryReady($: EngineInterface, c: Ctx) {
+  c.readyAt = await $.clock.now()
+  await release($, c)
+  // A compaction's row (done or failed) matters more and stays until the person writes.
+  const current = await read($, notice)
+  if (current && current.kind !== 'hold' && current.kind !== 'ready') return
+  await setNotice($, { kind: 'ready', text: c.t.ready(fmtTime(c.readyAt)) })
 }
 
 async function runQueued($: EngineInterface, c: Ctx) {
@@ -330,12 +349,15 @@ export const register: Register = (on, options) => {
     stepHasTools: false,
     ownCompacting: false,
     requestOutcome: null,
+    readyAt: null,
   }
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    // A reload starts over with no helper: a hold row left from before is stale.
+    // A reload starts over with no helper and no ready summary in mind: those rows from before are stale.
     await clearHoldNotice($)
+    const left = await read($, notice)
+    if (left?.kind === 'ready') await setNotice($, null)
     await registerTool($)
     // A (re)load hears no idle edge for a session already idle: read the state and act on it.
     const info = await $.session.info().catch(() => null)
@@ -404,6 +426,13 @@ export const register: Register = (on, options) => {
       // conversation back. A size still from before it is refused anyway (holdPlan's stale check).
       // The mod's own /compact runs as a turn: its compaction still holds the flag until it is done.
       if (!c.requestPending) c.compactedSinceTurn = false
+      // A ready summary covers the conversation it ran over: a turn that answered something else
+      // (not the person's, whose compaction installed it and cleared it) leaves it stale.
+      if (c.readyAt !== null) {
+        c.readyAt = null
+        const current = await read($, notice)
+        if (current?.kind === 'ready') await setNotice($, null)
+      }
       // A turn that started while held (a background task, /loop, a message: not the person, whose
       // prompt already released it) renewed the cache, so the deadline is from the old expiry.
       // Let it go; the idle edge plans a new one.
@@ -424,9 +453,23 @@ export const register: Register = (on, options) => {
     if (e.agentId) return result
     if (e.trigger === 'manual' && c.requestPending) c.requestOutcome = result.skip !== undefined ? { skip: result.skip } : {}
     if (result.skip !== undefined) return result
+    // A summary ready ahead of time goes in at the person's prompt; core reusing it makes no request.
+    const fromReady = e.trigger === 'auto' && c.readyAt !== null && result.usage === undefined ? c.readyAt : undefined
     const kind: CompactKind =
-      e.trigger === 'manual' && c.requestPending ? 'request' : e.trigger === 'auto' && wasAway ? 'away' : 'other'
-    await afterCompaction($, c, kind, result.tokensBefore, result.tokensAfter)
+      e.trigger === 'manual' && c.requestPending ? 'request' : e.trigger === 'auto' && (wasAway || fromReady !== undefined) ? 'away' : 'other'
+    await afterCompaction($, c, kind, result.tokensBefore, result.tokensAfter, fromReady)
+    return result
+  }).catch(($, e, next) => next(e))
+
+  // Idle compaction computes its summary ahead of time, while the cache is warm, and installs it at
+  // the next prompt. A precompute inside a main turn is a background one: nothing to say there.
+  // Only one that began and ended while the person was away and the mod held the laptop is idle
+  // compaction's: one begun in a turn may finish after it, and without a hold there is nothing to end.
+  on('session.compact', { trigger: 'precompute' }, async ($, e, next) => {
+    const busyBefore = c.inMainTurn || c.personSinceIdle
+    const result = await next(e)
+    if (e.agentId || result.skip !== undefined || busyBefore || c.inMainTurn || c.personSinceIdle || !c.hold) return result
+    await onSummaryReady($, c)
     return result
   }).catch(($, e, next) => next(e))
 

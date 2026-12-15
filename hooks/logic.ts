@@ -99,6 +99,7 @@ export function copy(lang: Lang) {
     return {
       holding: (until: string) => `Жду сжатия сессии в простое до ${until} · ноутбук не уснёт, экран гаснет как обычно`,
       holdingOnBattery: (until: string) => `Жду сжатия сессии до ${until}, но ноутбук на батарее, поэтому не держу его`,
+      ready: (at: string) => `Итог сжатия готов в ${at}, пока кэш тёплый · подставится, когда напишешь; ноутбук уже может уснуть`,
       compacted: (kind: CompactKind, at: string, before?: number, after?: number) =>
         (kind === 'away' ? `Сессия сжата в ${at}, пока тебя не было` : kind === 'request' ? `Сессия сжата в ${at} по запросу` : `Сессия сжата в ${at}`) +
         sizes(before, after),
@@ -117,6 +118,7 @@ export function copy(lang: Lang) {
   return {
     holding: (until: string) => `Waiting for idle compaction until ${until} · the laptop won't sleep, the screen still turns off`,
     holdingOnBattery: (until: string) => `Waiting for idle compaction until ${until}, but on battery, so not holding the laptop awake`,
+    ready: (at: string) => `Summary ready at ${at}, on a warm cache · it goes in when you write; the laptop may sleep now`,
     compacted: (kind: CompactKind, at: string, before?: number, after?: number) =>
       (kind === 'away' ? `Session compacted at ${at} while you were away` : kind === 'request' ? `Session compacted at ${at} on request` : `Session compacted at ${at}`) +
       sizes(before, after),
