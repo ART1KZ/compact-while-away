@@ -7,6 +7,8 @@ import { copy, fmtTime, holdPlan, idleThreshold, limitCrossed, type CompactKind,
 const PLUGIN = 'compact-while-away'
 const TOOL_NAME = 'compact_session'
 const MIN = 60_000
+/** How long after the summary is ready the mod installs it: core keeps the summary once the precompute's hooks are done. */
+const INSTALL_DELAY_MS = 5_000
 /** Prompt origins that are the person's own words; anything else (notifications, peers, plugins) is not. */
 const PERSON_ORIGINS: readonly string[] = ['composer', 'bridge', 'sdk']
 
@@ -39,8 +41,13 @@ type Ctx = {
   inMainTurn: boolean
   /** The person wrote since the last idle edge: a compaction now is theirs, not "while away". */
   personSinceIdle: boolean
-  /** A compaction the tool queued, run once the turn has ended. */
-  queued: { instructions?: string } | null
+  /**
+   * A compaction to run once idle: the tool's (with its instructions), or the install of the summary
+   * Claude Code finished ahead of time (`readyAt`, when it was ready).
+   */
+  queued: { instructions?: string; readyAt?: number } | null
+  /** While the mod installs a ready summary: when it was ready (ms). */
+  installing: number | null
   /** A compaction happened since the main turn last ended (or the person last wrote): no hold until then. */
   compactedSinceTurn: boolean
   hold: Hold | null
@@ -61,7 +68,8 @@ type Ctx = {
   requestOutcome: { skip?: string } | null
   /**
    * When Claude Code finished the idle summary ahead of time (ms), while the main conversation waits:
-   * it goes in at the next prompt. No hold until then; null once a main turn ends or a compaction ran.
+   * the mod installs it right away, else it goes in at the next prompt. No hold until then; null once
+   * a main turn ends or a compaction ran.
    */
   readyAt: number | null
 }
@@ -171,22 +179,30 @@ async function arm($: EngineInterface, c: Ctx) {
 }
 
 /** Any compaction of the main conversation: the size read before it is stale, a hold has nothing left to wait for. */
-async function afterCompaction($: EngineInterface, c: Ctx, kind: CompactKind, before?: number, after?: number, atMs?: number) {
+async function afterCompaction(
+  $: EngineInterface,
+  c: Ctx,
+  kind: CompactKind,
+  before?: number,
+  after?: number,
+  atMs?: number,
+  fresh?: boolean,
+) {
   c.compactedSinceTurn = true
   c.readyAt = null
   await release($, c)
   // Every compaction of the main conversation gets a row, so the person can always tell it happened.
   const at = fmtTime(atMs ?? (await $.clock.now()))
-  await setNotice($, { kind: 'done', text: c.t.compacted(kind, at, before, after) })
+  await setNotice($, { kind: 'done', text: c.t.compacted(kind, at, before, after, fresh) })
 }
 
 /**
- * Claude Code finished the idle summary ahead of time, on the warm cache: it goes in at the next
- * prompt, so the hold has nothing left to wait for. Say so, since the transcript shows nothing until then.
+ * Claude Code finished the idle summary ahead of time, on the warm cache. Core would install it only
+ * at the next prompt; the mod installs it a moment later, and the hold stays until that is over
+ * (afterCompaction, or a failed or cancelled install), so the laptop does not sleep in between.
  */
 async function onSummaryReady($: EngineInterface, c: Ctx) {
   c.readyAt = await $.clock.now()
-  await release($, c)
   // A compaction's row (done or failed) matters more and stays until the person writes.
   const current = await read($, notice)
   if (current && current.kind !== 'hold' && current.kind !== 'ready') return
@@ -197,10 +213,19 @@ async function runQueued($: EngineInterface, c: Ctx) {
   const q = c.queued
   if (!q) return
   c.queued = null
+  const readyAt = q.readyAt
+  // A ready summary covers the conversation it ran over: once the person wrote or a turn ran, it is theirs.
+  const isStale = () => readyAt !== undefined && (c.readyAt !== readyAt || c.personSinceIdle || c.inMainTurn)
+  if (isStale()) {
+    await release($, c)
+    return
+  }
+  const kind: CompactKind = readyAt !== undefined ? 'away' : 'request'
   // Set before the call, so a hold armed meanwhile cannot read the size from before this compaction.
   const wasCompacted = c.compactedSinceTurn
   c.compactedSinceTurn = true
   c.gen += 1
+  c.installing = readyAt ?? null
   try {
     c.ownCompacting = true
     let result
@@ -212,16 +237,27 @@ async function runQueued($: EngineInterface, c: Ctx) {
     if (result.skip !== undefined) {
       c.compactedSinceTurn = wasCompacted
       await setNotice($, { kind: 'error', text: c.t.failed(result.skip) })
+      if (readyAt !== undefined) await release($, c)
       return
     }
-    await afterCompaction($, c, 'request', result.tokensBefore, result.tokensAfter)
+    await afterCompaction($, c, kind, result.tokensBefore, result.tokensAfter, readyAt, readyAt !== undefined && result.usage !== undefined)
   } catch (err) {
+    // An install the person or a turn overtook (the call rejects once a turn runs) is core's now, at
+    // their prompt: a /compact after that turn would compact again, with a fresh summary.
+    if (isStale()) {
+      c.compactedSinceTurn = wasCompacted
+      await release($, c)
+      return
+    }
     // The desktop app runs Claude Code as an SDK session, where a plugin cannot compact directly
     // yet ("not available in a headless (-p / SDK) session"): run /compact there instead.
     const failure = await compactViaCommand($, c, q.instructions)
     if (failure === null) return
     c.compactedSinceTurn = wasCompacted
     await setNotice($, { kind: 'error', text: c.t.failed(failure) })
+    if (readyAt !== undefined) await release($, c)
+  } finally {
+    c.installing = null
   }
 }
 
@@ -306,6 +342,8 @@ async function deliverLimit($: EngineInterface, c: Ctx) {
 
 async function onPersonPrompt($: EngineInterface, c: Ctx) {
   c.personSinceIdle = true
+  // A ready summary not installed yet goes in at this very prompt, by core.
+  if (c.queued?.readyAt !== undefined) c.queued = null
   c.compactedSinceTurn = false
   await release($, c)
   const current = await read($, notice)
@@ -339,6 +377,7 @@ export const register: Register = (on, options) => {
     inMainTurn: false,
     personSinceIdle: false,
     queued: null,
+    installing: null,
     compactedSinceTurn: false,
     hold: null,
     gen: 0,
@@ -453,16 +492,23 @@ export const register: Register = (on, options) => {
     if (e.agentId) return result
     if (e.trigger === 'manual' && c.requestPending) c.requestOutcome = result.skip !== undefined ? { skip: result.skip } : {}
     if (result.skip !== undefined) return result
+    // The mod's /compact installing a ready summary is shown at the time it was ready, and says so
+    // when core wrote it anew (a request of its own) instead of reusing it.
+    const installing = e.trigger === 'manual' && c.requestPending ? c.installing : null
     // A summary ready ahead of time goes in at the person's prompt; core reusing it makes no request.
     const fromReady = e.trigger === 'auto' && c.readyAt !== null && result.usage === undefined ? c.readyAt : undefined
     const kind: CompactKind =
-      e.trigger === 'manual' && c.requestPending ? 'request' : e.trigger === 'auto' && (wasAway || fromReady !== undefined) ? 'away' : 'other'
-    await afterCompaction($, c, kind, result.tokensBefore, result.tokensAfter, fromReady)
+      e.trigger === 'manual' && c.requestPending
+        ? installing !== null ? 'away' : 'request'
+        : e.trigger === 'auto' && (wasAway || fromReady !== undefined) ? 'away' : 'other'
+    const atMs = installing ?? fromReady
+    await afterCompaction($, c, kind, result.tokensBefore, result.tokensAfter, atMs, installing !== null && result.usage !== undefined)
     return result
   }).catch(($, e, next) => next(e))
 
   // Idle compaction computes its summary ahead of time, while the cache is warm, and installs it at
-  // the next prompt. A precompute inside a main turn is a background one: nothing to say there.
+  // the next prompt; the mod installs it right away instead, so the person away pays for no cold
+  // cache and sees the compaction. A precompute inside a main turn is a background one: nothing there.
   // Only one that began and ended while the person was away and the mod held the laptop is idle
   // compaction's: one begun in a turn may finish after it, and without a hold there is nothing to end.
   on('session.compact', { trigger: 'precompute' }, async ($, e, next) => {
@@ -470,6 +516,15 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     if (e.agentId || result.skip !== undefined || busyBefore || c.inMainTurn || c.personSinceIdle || !c.hold) return result
     await onSummaryReady($, c)
+    // Queued only once the delay is over, so no idle edge before then runs it early. By then the
+    // person, a turn or another compaction may have taken the summary (readyAt cleared or renewed).
+    // A compaction the tool queued keeps its instructions.
+    const at = c.readyAt
+    $.clock.after(INSTALL_DELAY_MS, () => {
+      if (at === null || c.readyAt !== at) return
+      c.queued ??= { readyAt: at }
+      queueIdle($, c)
+    })
     return result
   }).catch(($, e, next) => next(e))
 

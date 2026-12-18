@@ -38,9 +38,10 @@ one-hour cache, the mod asks Windows to keep the system running. **The screen st
 It lets go as soon as the compaction has run, when you write again, when the session ends, or
 after 70 minutes at most. By default it holds only on AC power.
 
-Claude Code computes that summary ahead of time, a few minutes before the cache expires, and puts
-it in when you next write. The transcript shows nothing until then, so the mod says when the
-summary is ready and lets the laptop sleep right away instead of waiting for the cache to expire.
+Claude Code computes that summary ahead of time, a few minutes before the cache expires, but on
+its own puts it in only when you next write: until then the session still holds the whole old
+context. The mod compacts the session with that summary as soon as it is ready, so you come back
+to a compacted session and the transcript shows it, and then lets the laptop sleep.
 
 ### 2. Lets Claude compact its own session when you ask
 
@@ -68,7 +69,7 @@ your `/compact`, the automatic one, or the mod's own. It stays until you write a
 
 ```text
 Waiting for idle compaction until 15:41 · the laptop won't sleep, the screen still turns off
-Summary ready at 15:33, on a warm cache · it goes in when you write; the laptop may sleep now
+Summary ready at 15:33 · compacting the session now
 Session compacted at 15:33 while you were away · 312k → 41k
 Session compacted at 18:02 on request · 245k → 38k
 Session compacted at 19:10 · 410k → 45k

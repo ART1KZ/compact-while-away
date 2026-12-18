@@ -25,6 +25,12 @@ function engine(
     idleMin?: string | null
     /** Compactions report the summarizer's request: a fresh one, not a summary computed ahead of time. */
     compactUsage?: boolean
+    /** Every compaction but the precompute is vetoed, as a hook of another plugin might veto the mod's. */
+    pluginSkip?: string
+    /** The mod's own compaction (any but precompute, manual, auto) takes this long. */
+    pluginDelayMs?: number
+    /** ...and then fails, as $.session.compact does once a turn has started. */
+    pluginThrows?: boolean
   } = {},
 ) {
   const seen = {
@@ -61,12 +67,16 @@ function engine(
   on('turn.complete', () => ({ text: '' }))
   on('session.compact', async (_, e) => {
     // The desktop app runs Claude Code as an SDK session, where a plugin cannot compact directly.
-    if (opts.headless && e.trigger !== 'manual' && e.trigger !== 'auto') {
+    if (opts.headless && e.trigger !== 'manual' && e.trigger !== 'auto' && e.trigger !== 'precompute') {
       throw new Error('$.session.compact: not available in a headless (-p / SDK) session yet: compaction here runs inside a turn (a /compact prompt)')
     }
+    const own = e.trigger !== 'manual' && e.trigger !== 'auto' && e.trigger !== 'precompute'
+    if (own && opts.pluginDelayMs) await clock.sleep(opts.pluginDelayMs)
+    if (own && opts.pluginThrows) throw new Error('$.session.compact: a turn is running')
     seen.compactions.push(e.instructions)
     if (opts.compactDelayMs) await clock.sleep(opts.compactDelayMs)
     if (opts.compactSkip) return { skip: opts.compactSkip }
+    if (opts.pluginSkip && e.trigger !== 'precompute') return { skip: opts.pluginSkip }
     return {
       messages: [SUMMARY],
       tokensBefore: 312_000,
@@ -531,46 +541,153 @@ async function precompute($: Engine, agentId?: string) {
   return $.session.compact({ trigger: 'precompute', messages: [SUMMARY], ...(agentId ? { agentId } : {}) } as never)
 }
 
-test('a summary computed ahead of time ends the hold and says it is ready', async ($, on) => {
+test('a ready summary ends the hold and is installed right away, as compacted while away at its time', async ($, on) => {
   const { seen, clock } = engine(on, BIG)
   await start($)
   await $.session.state({ status: 'idle' })
   await clock.settle()
   expect(seen.spawns.length).toBe(1)
 
-  await clock.advance(55 * MIN)
-  await $.session.state({ status: 'busy' }) // the precompute itself
+  // Ready at hh:mm:58, so the install, seconds later, falls in the next minute.
+  await clock.advance(55 * MIN + 58_000)
   await precompute($)
+  await clock.advance(1_000)
+  expect(await band($)).toContain('Summary ready at')
+  expect(seen.compactions.length).toBe(1) // only the precompute so far: the install waits a moment
+
   await clock.advance(16_000)
   expect(seen.killed).toBe(1)
+  expect(seen.compactions.length).toBe(2)
   const row = await band($)
-  expect(row).toContain('Summary ready at')
-  expect(row).toContain(fmtTime(NOW + 55 * MIN))
+  expect(row).toContain('while you were away')
+  expect(row).toContain(fmtTime(NOW + 55 * MIN + 58_000))
+  expect(row).toContain('312k → 41k')
+  expect(row).not.toContain('written anew')
 
-  // The idle edge after the precompute holds nothing: there is nothing left to wait for.
+  // Nothing is left to wait for: the next idle edge holds nothing.
   await $.session.state({ status: 'idle' })
   await clock.settle()
   expect(seen.spawns.length).toBe(1)
-  expect(await band($)).toContain('Summary ready at')
 })
 
-test('the ready summary going in at the person\'s prompt is shown as compacted while away, at its time', async ($, on) => {
-  const { clock } = engine(on, BIG)
+test('a ready summary that arrives while the session reads busy is installed at the idle edge', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
   await start($)
   await $.session.state({ status: 'idle' })
   await clock.settle()
-  await clock.advance(55 * MIN)
+  await $.session.state({ status: 'busy' }) // the precompute itself
   await precompute($)
+  await clock.advance(16_000)
+  expect(seen.compactions.length).toBe(1)
+  await $.session.state({ status: 'idle' })
   await clock.settle()
+  expect(seen.compactions.length).toBe(2)
+  expect(await band($)).toContain('while you were away')
+})
 
-  await clock.advance(40 * MIN)
+test('in an SDK session the ready summary goes in through /compact and is shown as away', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { headless: true })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await clock.advance(58_000) // ready at hh:mm:58: anything later falls in the next minute
+  await precompute($)
+  await clock.advance(5_500)
+  expect(seen.commands).toEqual(['/compact'])
+  await $.session.compact({ trigger: 'manual', messages: [SUMMARY] } as never)
+  await clock.settle()
+  const row = await band($)
+  expect(row).toContain('while you were away')
+  expect(row).toContain(fmtTime(NOW + 58_000))
+  expect(row).not.toContain('on request')
+})
+
+test('a summary written anew at the install is said so', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { compactUsage: true })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($)
+  await clock.advance(16_000)
+  expect(seen.compactions.length).toBe(2)
+  const row = await band($)
+  expect(row).toContain('while you were away')
+  expect(row).toContain('summary written anew')
+})
+
+test('a vetoed install shows the failure', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { pluginSkip: 'blocked by a hook' })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($)
+  await clock.advance(16_000)
+  expect(seen.compactions.length).toBe(2)
+  expect(await band($)).toContain('Could not compact the session: blocked by a hook')
+  await $.session.state({ status: 'idle' })
+  await clock.advance(16_000)
+  expect(seen.compactions.length).toBe(2)
+})
+
+test('the person writing before the install leaves the summary to their prompt, shown as away at its time', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await clock.advance(58_000) // ready at hh:mm:58: anything later falls in the next minute
+  await precompute($)
+  await clock.advance(1_000)
+
   await person($)
   expect(await band($)).toBeUndefined()
+  await clock.advance(16_000)
+  expect(seen.compactions.length).toBe(1)
   await $.turn.start({ text: 'next task', turnId: 'r1' })
   await $.session.compact({ trigger: 'auto', messages: [SUMMARY] }) // core reuses it: no usage
   const row = await band($)
   expect(row).toContain('while you were away')
-  expect(row).toContain(fmtTime(NOW + 55 * MIN))
+  expect(row).toContain(fmtTime(NOW + 58_000))
+})
+
+test('the laptop stays held until the install is done', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { pluginDelayMs: 30_000 })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($)
+  await clock.advance(20_000) // the install runs, and the helper's heartbeat came by meanwhile
+  expect(seen.killed).toBe(0)
+  await clock.advance(31_000)
+  expect(seen.compactions.length).toBe(2)
+  expect(seen.killed).toBe(1)
+  expect(await band($)).toContain('while you were away')
+})
+
+test('an idle edge right after the precompute still waits for the install delay', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await $.session.state({ status: 'busy' }) // the precompute itself
+  await precompute($)
+  await $.session.state({ status: 'idle' })
+  await clock.advance(1_000)
+  expect(seen.compactions.length).toBe(1)
+  await clock.advance(16_000)
+  expect(seen.compactions.length).toBe(2)
+})
+
+test('an install the person overtakes is not retried through /compact', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { pluginDelayMs: 10_000, pluginThrows: true })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($)
+  await clock.advance(6_000) // the install has started
+  await person($)
+  await $.turn.start({ text: 'next task', turnId: 'o1' })
+  await clock.advance(16_000)
+  expect(seen.commands).toEqual([])
 })
 
 test('a vetoed precompute keeps the hold', async ($, on) => {
@@ -638,8 +755,7 @@ test('a fresh compaction at the person\'s prompt is not given the ready time', a
   await clock.settle()
   await clock.advance(55 * MIN)
   await precompute($)
-  await clock.settle()
-  await clock.advance(40 * MIN)
+  await clock.advance(1_000)
   await person($)
   await $.turn.start({ text: 'next task', turnId: 'r2' })
   await $.session.compact({ trigger: 'auto', messages: [SUMMARY] }) // core computed a new one: it has usage
@@ -667,7 +783,7 @@ test('a reload drops a ready row left from before, so the new hold shows', async
   expect(await band($)).toContain('Waiting for idle compaction')
 })
 
-test('a turn after the ready summary drops the row, and the next idle edge may hold again', async ($, on) => {
+test('a turn ending before the install cancels it and drops the row; the next idle edge may hold again', async ($, on) => {
   const usage: Usage = { ...BIG }
   const { seen, clock } = engine(on, usage)
   await start($)
@@ -683,7 +799,8 @@ test('a turn after the ready summary drops the row, and the next idle edge may h
   await endTurn($, 'b2')
   expect(await band($)).not.toContain('Summary ready at')
   await $.session.state({ status: 'idle' })
-  await clock.settle()
+  await clock.advance(10_000)
+  expect(seen.compactions.length).toBe(1)
   expect(seen.spawns.length).toBe(2)
 })
 

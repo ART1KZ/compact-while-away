@@ -52,11 +52,26 @@ Two related wishes from the same conversation:
    - while holding: `Waiting for idle compaction until HH:MM · the laptop won't sleep`;
    - once Claude Code has computed the idle summary ahead of time (`session.compact` with
      `trigger: 'precompute'`, main conversation, begun and finished outside a main turn and the
-     person's prompt, while a hold runs): the hold ends and
-     `Summary ready at HH:MM, on a warm cache · it goes in when you write`. No new hold until a
-     main turn ends (that turn leaves the summary stale, so the row goes too). When the summary
-     goes in at the next prompt (an `auto` compaction core answers without a request, so no
-     `usage`), its row reads `…compacted at <ready time> while you were away`;
+     person's prompt, while a hold runs): the row reads
+     `Summary ready at HH:MM · compacting the session now`, and 5 s later (once core has kept the
+     summary; queued only then, so an idle edge in between does not run it early) the mod installs it through its own compaction path (`$.session.compact`, or
+     `/compact` in an SDK session), which reuses the kept summary. Core alone would install it only
+     at the next prompt: the session would sit uncompacted, and a cold-cache guard such as
+     cache-tax would price the whole old context. The row then reads
+     `…compacted at <ready time> while you were away`, plus `· summary written anew` when core made
+     a request of its own instead of reusing it. The hold stays until the install is over (done,
+     failed or cancelled), so the laptop does not sleep before it. The person writing first, or a main turn ending
+     first (the summary no longer covers the conversation), cancels the install, also one already
+     started whose call then fails (no `/compact` retry after the person's turn); a summary that
+     goes in at the person's prompt instead (an `auto` compaction core answers without a request,
+     so no `usage`) is shown the same way, at its ready time. What Claude Code 2.1.352 says of
+     itself (its settings text): the background summary is made "so that /compact finds it
+     ready", and core sends it in place of the context only once the prompt cache has expired.
+     So installing at ready time gives up the last ~5 warm minutes of full context, by the
+     person's choice (they return after hours or days). The precompute's `instructions` are left
+     alone: core's own summary already reads as a handoff (request, files, errors, checks, all
+     user messages, pending tasks, current work, next step), and a summary made with other
+     instructions than the install's might not be reused;
    - after any compaction of the main conversation:
      `Session compacted at HH:MM while you were away · 312k → 41k tokens` (or
      `…compacted on request…`, or a plain `Session compacted at HH:MM · …` for `/compact` and

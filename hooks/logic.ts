@@ -99,10 +99,11 @@ export function copy(lang: Lang) {
     return {
       holding: (until: string) => `Жду сжатия сессии в простое до ${until} · ноутбук не уснёт, экран гаснет как обычно`,
       holdingOnBattery: (until: string) => `Жду сжатия сессии до ${until}, но ноутбук на батарее, поэтому не держу его`,
-      ready: (at: string) => `Итог сжатия готов в ${at}, пока кэш тёплый · подставится, когда напишешь; ноутбук уже может уснуть`,
-      compacted: (kind: CompactKind, at: string, before?: number, after?: number) =>
+      ready: (at: string) => `Итог сжатия готов в ${at} · сейчас сожму сессию`,
+      compacted: (kind: CompactKind, at: string, before?: number, after?: number, fresh?: boolean) =>
         (kind === 'away' ? `Сессия сжата в ${at}, пока тебя не было` : kind === 'request' ? `Сессия сжата в ${at} по запросу` : `Сессия сжата в ${at}`) +
-        sizes(before, after),
+        sizes(before, after) +
+        (fresh ? ' · итог написан заново' : ''),
       failed: (reason: string) => `Не удалось сжать сессию: ${reason}`,
       notCompacted: '/compact отработал, но сессию не сжал',
       toolQueued: 'Сжатие поставлено в очередь: оно начнётся сразу после конца этого хода. Закончи ход обычным финальным сообщением.',
@@ -118,10 +119,11 @@ export function copy(lang: Lang) {
   return {
     holding: (until: string) => `Waiting for idle compaction until ${until} · the laptop won't sleep, the screen still turns off`,
     holdingOnBattery: (until: string) => `Waiting for idle compaction until ${until}, but on battery, so not holding the laptop awake`,
-    ready: (at: string) => `Summary ready at ${at}, on a warm cache · it goes in when you write; the laptop may sleep now`,
-    compacted: (kind: CompactKind, at: string, before?: number, after?: number) =>
+    ready: (at: string) => `Summary ready at ${at} · compacting the session now`,
+    compacted: (kind: CompactKind, at: string, before?: number, after?: number, fresh?: boolean) =>
       (kind === 'away' ? `Session compacted at ${at} while you were away` : kind === 'request' ? `Session compacted at ${at} on request` : `Session compacted at ${at}`) +
-      sizes(before, after),
+      sizes(before, after) +
+      (fresh ? ' · summary written anew' : ''),
     failed: (reason: string) => `Could not compact the session: ${reason}`,
     notCompacted: '/compact ran but did not compact the session',
     toolQueued: 'Compaction queued: it starts right after this turn ends. Finish the turn with your usual final message.',
