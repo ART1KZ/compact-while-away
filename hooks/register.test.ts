@@ -594,8 +594,12 @@ test('in an SDK session the ready summary goes in through /compact and is shown 
   await precompute($)
   await clock.advance(5_500)
   expect(seen.commands).toEqual(['/compact'])
+  // /compact runs as a turn of its own in an SDK session.
+  await $.turn.start({ text: '/compact', turnId: 'c1' })
   await $.session.compact({ trigger: 'manual', messages: [SUMMARY] } as never)
-  await clock.settle()
+  await endTurn($, 'c1')
+  await clock.advance(16_000)
+  expect(seen.killed).toBe(1)
   const row = await band($)
   expect(row).toContain('while you were away')
   expect(row).toContain(fmtTime(NOW + 58_000))
@@ -627,6 +631,8 @@ test('a vetoed install shows the failure', async ($, on) => {
   await $.session.state({ status: 'idle' })
   await clock.advance(16_000)
   expect(seen.compactions.length).toBe(2)
+  expect(seen.killed).toBe(1)
+  expect(seen.spawns.length).toBe(1)
 })
 
 test('the person writing before the install leaves the summary to their prompt, shown as away at its time', async ($, on) => {
@@ -688,6 +694,55 @@ test('an install the person overtakes is not retried through /compact', async ($
   await $.turn.start({ text: 'next task', turnId: 'o1' })
   await clock.advance(16_000)
   expect(seen.commands).toEqual([])
+  expect(seen.killed).toBe(1)
+})
+
+test('the person coming back without a turn (a local command) still cancels the install', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($)
+  await clock.advance(2_000)
+  await person($, '/context') // answered locally: no main turn
+  await $.session.state({ status: 'busy' })
+  await $.session.state({ status: 'idle' })
+  await clock.advance(16_000)
+  expect(seen.compactions.length).toBe(1)
+  expect(seen.commands).toEqual([])
+})
+
+test('a session that ends before the install is not compacted', async ($, on) => {
+  const { seen, clock } = engine(on, BIG)
+  on('session.end', () => ({ sessionId: 's1' }) as never)
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($)
+  await clock.advance(2_000)
+  await $.session.end({ reason: 'clear' } as never)
+  await clock.advance(16_000)
+  expect(seen.compactions.length).toBe(1)
+  expect(seen.commands).toEqual([])
+})
+
+test('in an SDK session a vetoed install does not start another hold', async ($, on) => {
+  const { seen, clock } = engine(on, BIG, { headless: true, pluginSkip: 'blocked by a hook' })
+  await start($)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  await precompute($)
+  await clock.advance(5_500)
+  expect(seen.commands).toEqual(['/compact'])
+  await $.turn.start({ text: '/compact', turnId: 'c2' })
+  await $.session.compact({ trigger: 'manual', messages: [SUMMARY] } as never)
+  await endTurn($, 'c2')
+  await clock.advance(2_000)
+  expect(await band($)).toContain('blocked by a hook')
+  await $.session.state({ status: 'idle' })
+  await clock.advance(16_000)
+  expect(seen.spawns.length).toBe(1)
+  expect(seen.killed).toBe(1)
 })
 
 test('a vetoed precompute keeps the hold', async ($, on) => {

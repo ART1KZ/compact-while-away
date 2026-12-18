@@ -45,7 +45,9 @@ type Ctx = {
    * A compaction to run once idle: the tool's (with its instructions), or the install of the summary
    * Claude Code finished ahead of time (`readyAt`, when it was ready).
    */
-  queued: { instructions?: string; readyAt?: number } | null
+  queued: { instructions?: string; readyAt?: number; personEpoch?: number } | null
+  /** Bumped each time the person sends something, a turn or not: an install queued before it is stale. */
+  personEpoch: number
   /** While the mod installs a ready summary: when it was ready (ms). */
   installing: number | null
   /** A compaction happened since the main turn last ended (or the person last wrote): no hold until then. */
@@ -214,8 +216,10 @@ async function runQueued($: EngineInterface, c: Ctx) {
   if (!q) return
   c.queued = null
   const readyAt = q.readyAt
-  // A ready summary covers the conversation it ran over: once the person wrote or a turn ran, it is theirs.
-  const isStale = () => readyAt !== undefined && (c.readyAt !== readyAt || c.personSinceIdle || c.inMainTurn)
+  // A ready summary covers the conversation it ran over: once the person came back (even for a
+  // command that runs no turn) or a turn ran, it is theirs, and core installs it at their prompt.
+  const isStale = () =>
+    readyAt !== undefined && (c.readyAt !== readyAt || c.personEpoch !== q.personEpoch || c.personSinceIdle || c.inMainTurn)
   if (isStale()) {
     await release($, c)
     return
@@ -226,36 +230,41 @@ async function runQueued($: EngineInterface, c: Ctx) {
   c.compactedSinceTurn = true
   c.gen += 1
   c.installing = readyAt ?? null
+  // A failed install leaves nothing to hold for (the summary was made already), so no new hold
+  // until a turn ends; a failed request leaves the flag as it was.
+  const failed = async (reason: string) => {
+    if (readyAt === undefined) c.compactedSinceTurn = wasCompacted
+    await setNotice($, { kind: 'error', text: c.t.failed(reason) })
+    if (readyAt !== undefined) await release($, c)
+  }
   try {
-    c.ownCompacting = true
     let result
     try {
+      c.ownCompacting = true
       result = await $.session.compact(q.instructions ? { instructions: q.instructions } : {})
+    } catch (err) {
+      c.ownCompacting = false
+      // An install the person or a turn overtook (the call rejects once a turn runs) is core's now,
+      // at their prompt: a /compact after that turn would compact again, with a fresh summary.
+      if (isStale()) {
+        c.compactedSinceTurn = wasCompacted
+        await release($, c)
+        return
+      }
+      // The desktop app runs Claude Code as an SDK session, where a plugin cannot compact directly
+      // yet ("not available in a headless (-p / SDK) session"): run /compact there instead.
+      const failure = await compactViaCommand($, c, q.instructions)
+      if (failure !== null) await failed(failure)
+      return
     } finally {
       c.ownCompacting = false
     }
     if (result.skip !== undefined) {
-      c.compactedSinceTurn = wasCompacted
-      await setNotice($, { kind: 'error', text: c.t.failed(result.skip) })
-      if (readyAt !== undefined) await release($, c)
+      await failed(result.skip)
       return
     }
+    // Outside the try: a failure to show the row must not count as a failed compaction and run another.
     await afterCompaction($, c, kind, result.tokensBefore, result.tokensAfter, readyAt, readyAt !== undefined && result.usage !== undefined)
-  } catch (err) {
-    // An install the person or a turn overtook (the call rejects once a turn runs) is core's now, at
-    // their prompt: a /compact after that turn would compact again, with a fresh summary.
-    if (isStale()) {
-      c.compactedSinceTurn = wasCompacted
-      await release($, c)
-      return
-    }
-    // The desktop app runs Claude Code as an SDK session, where a plugin cannot compact directly
-    // yet ("not available in a headless (-p / SDK) session"): run /compact there instead.
-    const failure = await compactViaCommand($, c, q.instructions)
-    if (failure === null) return
-    c.compactedSinceTurn = wasCompacted
-    await setNotice($, { kind: 'error', text: c.t.failed(failure) })
-    if (readyAt !== undefined) await release($, c)
   } finally {
     c.installing = null
   }
@@ -342,6 +351,7 @@ async function deliverLimit($: EngineInterface, c: Ctx) {
 
 async function onPersonPrompt($: EngineInterface, c: Ctx) {
   c.personSinceIdle = true
+  c.personEpoch += 1
   // A ready summary not installed yet goes in at this very prompt, by core.
   if (c.queued?.readyAt !== undefined) c.queued = null
   c.compactedSinceTurn = false
@@ -378,6 +388,7 @@ export const register: Register = (on, options) => {
     personSinceIdle: false,
     queued: null,
     installing: null,
+    personEpoch: 0,
     compactedSinceTurn: false,
     hold: null,
     gen: 0,
@@ -520,9 +531,10 @@ export const register: Register = (on, options) => {
     // person, a turn or another compaction may have taken the summary (readyAt cleared or renewed).
     // A compaction the tool queued keeps its instructions.
     const at = c.readyAt
+    const epoch = c.personEpoch
     $.clock.after(INSTALL_DELAY_MS, () => {
-      if (at === null || c.readyAt !== at) return
-      c.queued ??= { readyAt: at }
+      if (at === null || c.readyAt !== at || c.personEpoch !== epoch) return
+      c.queued ??= { readyAt: at, personEpoch: epoch }
       queueIdle($, c)
     })
     return result
@@ -537,6 +549,9 @@ export const register: Register = (on, options) => {
   })
 
   on('session.end', async ($, e, next) => {
+    // A /clear goes on in the same process: an install still waiting would compact the new conversation.
+    c.readyAt = null
+    if (c.queued?.readyAt !== undefined) c.queued = null
     await release($, c)
     return next(e)
   })

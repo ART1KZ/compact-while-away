@@ -60,7 +60,10 @@ Two related wishes from the same conversation:
      cache-tax would price the whole old context. The row then reads
      `…compacted at <ready time> while you were away`, plus `· summary written anew` when core made
      a request of its own instead of reusing it. The hold stays until the install is over (done,
-     failed or cancelled), so the laptop does not sleep before it. The person writing first, or a main turn ending
+     failed or cancelled), so the laptop does not sleep before it; a failed install starts no new
+     hold until a turn ends (the precompute will not come again). The person sending anything
+     first (a prompt, or a command answered locally with no turn), the session ending (`/clear`
+     goes on in the same process), or a main turn ending
      first (the summary no longer covers the conversation), cancels the install, also one already
      started whose call then fails (no `/compact` retry after the person's turn); a summary that
      goes in at the person's prompt instead (an `auto` compaction core answers without a request,
